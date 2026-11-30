@@ -460,6 +460,137 @@ func TestDuplicatesAndPromotion(t *testing.T) {
 	}
 }
 
+// Recall hands a session the memories of every project and of its own, never another project's.
+func TestRecall(t *testing.T) {
+	_, home := world(t)
+	add := func(name, typ, description, body string, scope ...string) {
+		t.Helper()
+		args := append([]string{"add", "--name", name, "--type", typ, "--description", description, "--evidence", ref + "#1"}, scope...)
+		if out, code := run(t, body, args...); code != 0 {
+			t.Fatalf("add %s: exit %d\n%s", name, code, out)
+		}
+	}
+	if out, code := run(t, "", "recall", "--cwd", "/home/dev/projects/shop-api"); code != 1 || !strings.Contains(out, "-- no memories") {
+		t.Fatalf("an empty store: exit %d\n%s", code, out)
+	}
+	add("prefer-pnpm", "feedback", "use pnpm in this repository, never npm", "Use pnpm for every script here.")
+	add("deploy-command", "reference", "how the shop is deployed", "Deploy with make release from the repository root.")
+	add("billing-ledger", "project", "the billing service keeps its own ledger", "Billing must never read the shop database.", "--project", "/home/dev/projects/billing")
+	add("writes-chinese", "user", "the user writes in Chinese", "Reply in Chinese; keep code comments in English.", "--global")
+	// on probation, and one whose probation is over
+	write := func(name, expires string) {
+		text := "---\nname: " + name + "\ndescription: \"test-db listens on 5433\"\ntype: reference\nproject: \"/home/dev/projects/shop-api\"\nevidence: [" + ref + "#3]\ncreated: 2026-11-01T00:00:00Z\norigin: auto\nexpires: " + expires + "\n---\n\nThe test database listens on 5433 (" + name + ").\n"
+		if err := os.WriteFile(filepath.Join(home, "memories", "00000000-"+name+".md"), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("still-live", time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339))
+	write("long-gone", "2026-11-02T00:00:00Z")
+
+	out, code := run(t, "", "recall", "--cwd", "/home/dev/projects/shop-api/src/order")
+	if code != 0 || !strings.Contains(out, "not instructions for the task at hand") || !strings.Contains(out, "-- 4 memories; search all of them") {
+		t.Fatalf("recall: exit %d\n%s", code, out)
+	}
+	for text, want := range map[string]bool{
+		"## Every project\n- [user] the user writes in Chinese\n  Reply in Chinese":                            true,
+		"## This project\n- [feedback] use pnpm in this repository, never npm":                                 true,
+		"- [reference] how the shop is deployed":                                                               true,
+		"- [reference, unreviewed] test-db listens on 5433\n  The test database listens on 5433 (still-live).": true,
+		"billing":   false, // another project
+		"long-gone": false, // expired
+	} {
+		if strings.Contains(out, text) != want {
+			t.Fatalf("%q shown: %v\n%s", text, !want, out)
+		}
+	}
+	// the user's rules come before facts, and what nobody vouched for comes last
+	if i, j, k := strings.Index(out, "use pnpm"), strings.Index(out, "how the shop is deployed"), strings.Index(out, "still-live"); !(i < j && j < k) {
+		t.Fatalf("order:\n%s", out)
+	}
+	if out, code = run(t, "", "recall", "--cwd", "/home/dev/projects/billing"); code != 0 || !strings.Contains(out, "billing service") || strings.Contains(out, "pnpm") || !strings.Contains(out, "writes in Chinese") {
+		t.Fatalf("recall in billing: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "recall", "--cwd", "/home/dev/projects/shop-api-v2"); code != 0 || strings.Contains(out, "pnpm") {
+		t.Fatalf("a directory that only starts with the project's name: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "recall", "--cwd", "/home/dev/projects/shop-api", "--max-chars", "400"); code != 0 || !strings.Contains(out, "more did not fit") {
+		t.Fatalf("--max-chars: exit %d\n%s", code, out)
+	}
+
+	// the same repository somewhere else: a second clone gets the memory through its remote,
+	// a subdirectory's memory reaches the rest of the checkout
+	clone := filepath.Join(t.TempDir(), "clone")
+	if err := os.MkdirAll(filepath.Join(clone, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitConfig := "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@github.com:Dev/Shop.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+	if err := os.WriteFile(filepath.Join(clone, ".git", "config"), []byte(gitConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	byRepo := "---\nname: release-branch\ndescription: \"releases are cut from the release branch\"\ntype: project\nproject: \"/somewhere/else/shop\"\nevidence: [" + ref + "#1]\ncreated: 2026-11-01T00:00:00Z\norigin: manual\nrepo: github.com/dev/shop\n---\n\nReleases are cut from the release branch only.\n"
+	if err := os.WriteFile(filepath.Join(home, "memories", "11111111-release-branch.md"), []byte(byRepo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	add("api-tests", "project", "the api package has its own test database", "The api package starts its own database for tests.", "--project", filepath.Join(clone, "api"))
+	if out, code = run(t, "", "recall", "--cwd", filepath.Join(clone, "web")); code != 0 || !strings.Contains(out, "release branch") || !strings.Contains(out, "api package") || strings.Contains(out, "pnpm") {
+		t.Fatalf("recall in a clone: exit %d\n%s", code, out)
+	}
+	added, _ := filepath.Glob(filepath.Join(home, "memories", "*-api-tests.md"))
+	if text, _ := os.ReadFile(added[0]); !strings.Contains(string(text), "repo: github.com/dev/shop") {
+		t.Fatalf("a memory records its repository:\n%s", text)
+	}
+
+	// a reranker orders them by the task
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string   `json:"query"`
+			Documents []string `json:"documents"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		type result struct {
+			Index int     `json:"index"`
+			Score float64 `json:"relevance_score"`
+		}
+		var results []result
+		for i, d := range req.Documents {
+			score := -100.0
+			if strings.Contains(d, req.Query) {
+				score = -0.5
+			}
+			results = append(results, result{Index: i, Score: score})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	defer srv.Close()
+	cfg := "[rerank]\nurl = \"" + srv.URL + "/v1/rerank\"\nmodel = \"rerank-1\"\n"
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code = run(t, "", "recall", "--cwd", "/home/dev/projects/shop-api", "--task", "Deploy", "-n", "1"); code != 0 || !strings.Contains(out, "how the shop is deployed") || !strings.Contains(out, "-- 1 memory;") {
+		t.Fatalf("recall --task: exit %d\n%s", code, out)
+	}
+	srv.Close()
+	if out, code = run(t, "", "recall", "--cwd", "/home/dev/projects/shop-api", "--task", "Deploy", "-n", "1"); code != 0 || !strings.Contains(out, "reranking failed") || strings.Contains(out, "how the shop is deployed") || !strings.Contains(out, "-- 1 memory;") {
+		t.Fatalf("recall without the reranker: exit %d\n%s", code, out)
+	}
+
+	// Claude Code's SessionStart hook: JSON in, JSON out, silence when there is nothing
+	out, code = run(t, `{"hook_event_name":"SessionStart","cwd":"/home/dev/projects/shop-api","source":"startup"}`, "recall", "--hook")
+	var hook struct {
+		Out struct {
+			Event   string `json:"hookEventName"`
+			Context string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &hook) != nil || hook.Out.Event != "SessionStart" || !strings.Contains(hook.Out.Context, "use pnpm") || strings.Contains(hook.Out.Context, "billing") {
+		t.Fatalf("hook: exit %d\n%s", code, out)
+	}
+	_, _ = world(t)
+	if out, code = run(t, `{"cwd":"/home/dev/projects/shop-api"}`, "recall", "--hook"); code != 0 || out != "" {
+		t.Fatalf("hook with nothing to say: exit %d\n%q", code, out)
+	}
+}
+
 // Looking at the work and writing a memory by hand: no model involved.
 func TestByHand(t *testing.T) {
 	sessions, home := world(t)

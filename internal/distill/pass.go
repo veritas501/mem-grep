@@ -236,6 +236,9 @@ func build(p Pending, e excerpt, c candidate, now time.Time, ttl time.Duration) 
 	if !userBacked {
 		m.Expires = now.Add(ttl).UTC().Format(time.RFC3339)
 	}
+	if m.Project != "" {
+		m.Repo = Repo(m.Project)
+	}
 	var ns []int
 	for n := range turns {
 		ns = append(ns, n)
@@ -369,13 +372,13 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 						logf("%s  embedding failed, %q is kept without looking for duplicates: %v", p.Info.Ref(), c.Name, err)
 					case found && t.promote:
 						// the same habit in a second project: one global memory instead of two
-						m.Name, m.Project = t.old.Name, ""
+						m.Name, m.Project, m.Repo = t.old.Name, "", ""
 						m.ID = MemoryID("", m.Name)
 						m.Evidence = append(m.Evidence, t.old.Evidence...)
 						replaced, note = t.old.ID, fmt.Sprintf(", made global: says the same as %s (%.2f)", t.old.ID, t.score)
 						rep.Promoted++
 					case found:
-						m.Name, m.Project, m.ID = t.old.Name, t.old.Project, t.old.ID
+						m.Name, m.Project, m.Repo, m.ID = t.old.Name, t.old.Project, t.old.Repo, t.old.ID
 						note = fmt.Sprintf(", merged: says the same as %s (%.2f)", t.old.ID, t.score)
 						rep.Merged++
 					}

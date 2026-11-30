@@ -35,6 +35,7 @@ tool said goes live on probation and expires unless it is accepted.
   mgd daemon                           stay in the background, a pass every few minutes
   mgd run                              one pass now
   mgd status                           the daemon, the last pass, what is waiting
+  mgd recall                           the memories a session in this directory should start with
   mgd list / mgd review                the memories; those on probation
   mgd accept ID… | --all               keep memories for good
   mgd reject ID… / mgd rm ID…          delete them
@@ -90,7 +91,7 @@ func NewRoot() *cobra.Command {
 	}
 	root.SetVersionTemplate(version.String("mgd") + "\n")
 	root.CompletionOptions.DisableDefaultCmd = true
-	root.AddCommand(runCmd(a), daemonCmd(a), statusCmd(a), serviceCmd(a), pendingCmd(a), readCmd(a), markCmd(a), addCmd(a), reviewCmd(a), acceptCmd(a), rejectCmd(a), listCmd(a), rmCmd(a),
+	root.AddCommand(runCmd(a), daemonCmd(a), statusCmd(a), serviceCmd(a), recallCmd(a), pendingCmd(a), readCmd(a), markCmd(a), addCmd(a), reviewCmd(a), acceptCmd(a), rejectCmd(a), listCmd(a), rmCmd(a),
 		&cobra.Command{Use: "version", Short: "Print the build identity", Args: cobra.NoArgs, Run: func(cmd *cobra.Command, _ []string) {
 			fmt.Fprintln(cmd.OutOrStdout(), version.String("mgd"))
 		}})
@@ -450,6 +451,9 @@ project replaces the memory.`,
 				m.Project = cwd
 			}
 			m.Created, m.Origin = a.now().UTC().Format(time.RFC3339), "manual"
+			if m.Project != "" {
+				m.Repo = distill.Repo(m.Project)
+			}
 			if err := m.Validate(); err != nil {
 				return err
 			}
