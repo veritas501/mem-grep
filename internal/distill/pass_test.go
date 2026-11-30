@@ -112,3 +112,19 @@ func TestTransient(t *testing.T) {
 		}
 	}
 }
+
+// Anchors must be in the memory's own text; the lease doubles with each confirmation, up to six
+// times the TTL.
+func TestAnchorsAndLease(t *testing.T) {
+	m := Memory{Description: "test-db listens on 5433", Body: "The setting is in .env.test."}
+	got := anchorsOf(m, []string{" 5433 ", "5433", ".env.test", "to", "elsewhere", `in "quotes"`, "test-db", "listens on", "setting", "The setting"})
+	if strings.Join(got, "|") != "5433|.env.test|test-db|listens on|setting" {
+		t.Fatalf("%q", got)
+	}
+	day := 24 * time.Hour
+	for n, want := range []time.Duration{30 * day, 60 * day, 120 * day, 180 * day, 180 * day} {
+		if got := lease(30*day, n); got != want {
+			t.Errorf("after %d confirmations: %s, want %s", n, got, want)
+		}
+	}
+}

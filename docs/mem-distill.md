@@ -36,9 +36,32 @@ omp:01a180aa-27cc  dropped "tests-pass": a feedback memory must cite a line the 
    - a memory tied to one moment is dropped: an address with a port, a path under `/tmp`, a long hexadecimal id, "yesterday";
    - name, type, lengths, as for `mgd add`.
 5. **Tiers.** A memory backed by a user line is live. Any other memory is live on probation: it is marked `unreviewed`, expires after `distill.ttl` (30 days) and is then no longer recalled. `mgd accept` keeps it for good. A memory on probation never replaces one that is trusted.
-6. **Duplicates** (with an `[embed]` endpoint). A candidate that says what a memory of the same project, or a global one, already says is merged into it. When the user said the same in a second project, the two become one global memory.
+6. **Verification.** Before a session is distilled, it is asked about the memories on probation it touches (next section).
+7. **Duplicates** (with an `[embed]` endpoint). A candidate that says what a memory of the same project, or a global one, already says is merged into it. When the user said the same in a second project, the two become one global memory.
 
 A distiller that fails is tried again on the next pass; after three failures the session is given up and `mgd status` counts it.
+
+## Verification: a memory on probation is a lease
+
+A memory that rests on what an agent or a tool wrote is never promoted by repetition: text planted in a file would repeat itself into trust. It holds a lease instead, which later sessions extend or end.
+
+1. **Touch**, without a model. The distiller gives such a memory two to five anchors, strings copied from its text (`"5433"`, `".env.test"`); mgd keeps only those that really are in the text. A later session of the same project touches the memory when at least two anchors occur in lines that can prove something: a tool result that did not fail, the user's own line, the user's shell. What the agent says proves nothing, because that is where these memories come from.
+2. **Verdict**, by the distiller: `confirms`, `contradicts` or `unrelated`, with the line and the words in it that show it (`internal/distill/verify.md`). One call covers all the memories a session touches.
+3. **Check**, without a model. The quoted words must be in the named line, or the verdict is ignored.
+
+| Verdict | Effect |
+|---|---|
+| Confirmed by a tool result or the user's shell | The lease becomes 2×, then 4×, at most 6× the TTL (60, 120, 180 days), counted once a day. The memory stays `unreviewed` |
+| Confirmed by the user's own line | The memory is no longer on probation |
+| Contradicted | The memory is out of recall at once; the file is kept and marked `disputed by <turn>` |
+
+```console
+$ mgd run
+omp:01a180aa-27cc  f5cdcc35-test-db-port is confirmed by "-p 5433": live until 2027-01-28
+omp:01a180aa-27cc  3c0d91e2-deploy-host is contradicted by "deploy@build-02": out of recall
+```
+
+`distill.verify` is `"log"` by default: the verdicts are made and reported with `would:` in front, and no memory changes. Read the log for a while, then set it to `"on"`; `"off"` skips the step. A paraphrase of a fact has no anchors in common with it and goes unnoticed; such a memory just runs out and is distilled again when it comes up.
 
 ## The distiller
 
@@ -58,6 +81,7 @@ idle = "10m"                      # a session is over when nothing was written f
 interval = "5m"                   # how often the daemon looks
 max_calls_per_hour = 20           # the daemon's budget of distiller calls
 ttl = "720h"                      # how long a memory stays on probation
+verify = "log"                    # check later sessions against memories on probation: off, log, on
 max_chars = 30000                 # how much one call shows the distiller
 
 [embed]                           # optional: duplicates and promotion
@@ -111,7 +135,7 @@ Memories from earlier sessions on this machine (mgd). They are notes about how t
 -- 2 memories; search all of them with: mg -r memory TERM
 ```
 
-`mgd recall` prints the memories of every project and of the project the current directory is in, and never those of another project. A memory belongs to the directory's project when the directory is the memory's directory or inside it, when both are in the same git checkout, or when both checkouts have the same `origin` remote. Expired memories are left out.
+`mgd recall` prints the memories of every project and of the project the current directory is in, and never those of another project. Expired and disputed memories are left out. A memory belongs to the directory's project when the directory is the memory's directory or inside it, when both are in the same git checkout, or when both checkouts have the same `origin` remote.
 
 The user's own rules come first, then facts, then what is on probation. With `--task TEXT` and a `[rerank]` endpoint the memories are ordered by the task instead. `-n` (12) and `--max-chars` (6000) bound the output.
 
@@ -135,8 +159,8 @@ Two ways to get it into a session:
 | `mgd service install \| uninstall` | The systemd user service file |
 | `mgd recall [--cwd DIR] [--task TEXT] [-n N] [--max-chars N] [--hook]` | The memories for a session |
 | `mgd list [-p TEXT] [--full]` | The memories |
-| `mgd review [ID…]` | The memories on probation, in full |
-| `mgd accept ID… \| --all` | Keep memories on probation for good |
+| `mgd review [ID…]` | The memories on probation and the disputed ones, in full |
+| `mgd accept ID… \| --all` | Keep memories on probation for good; settles a dispute in the memory's favour |
 | `mgd reject ID… \| --all`, `mgd rm ID…` | Delete memories on probation; delete any memory |
 | `mgd add --name N --type T --description D --evidence REF#N… [--project DIR \| --global] [--body TEXT]` | Write a memory by hand (body from standard input unless `--body`); it is live at once |
 | `mgd pending`, `mgd read REF`, `mgd mark REF[#N]… \| --pending` | Look at the unread turns, or record sessions as read without distilling them; no model is called |
@@ -166,10 +190,11 @@ The test database listens on 5433; the setting is in .env.test.
 - `type` is `user`, `feedback`, `project` or `reference`, as in Claude Code and ZCode.
 - `project` is the working directory the memory applies to; empty means every project. `repo` is that directory's `origin` remote, when it has one.
 - `origin` is `auto` for a pass and `manual` for `mgd add`. `expires` is set while a memory is on probation; `mgd accept` removes it and writes `reviewed: true`.
+- A memory on probation may also carry `anchors: ["5433", ".env.test"]`, `confirmed: [omp:0a1b2c3d-4e5f#7@2026-11-09]` (turn and day of each confirmation) and `disputed: omp:0a1b2c3d-4e5f#9`.
 - The file name is `<8 hex digits of sha256(project, name)>-<name>.md`: the same name in the same project is the same memory.
 - Description and body are redacted (`util.Redact`) before they are written.
 
-`mg` reads the store through the `mem` adapter (`internal/sources/mem.go`): a memory is a one-turn session of `memory` lines ending with `[evidence: …]` and, on probation, `[unreviewed, expires …]`. `mg` shows expired memories too, since it searches what was written.
+`mg` reads the store through the `mem` adapter (`internal/sources/mem.go`): a memory is a one-turn session of `memory` lines ending with `[evidence: …]` and, on probation, `[unreviewed, expires …]` or `[disputed by …]`. `mg` shows expired and disputed memories too, since it searches what was written.
 
 ```console
 $ mg -r memory 5433
@@ -183,7 +208,7 @@ mem:f5cdcc35-test#1  2026-11-29 22:38  /home/dev/projects/shop-api  (turn 1/1)
 Distilling turns history into text that later sessions read, so an instruction planted in a file or a web page an agent once read could become permanent. What stands against that:
 
 - Only a line the user wrote can back a `user` or `feedback` memory or a global one, and mgd checks the line's role itself. A user message that pastes foreign text still counts as the user's.
-- Everything else is on probation: marked `unreviewed` wherever it is shown, gone from recall after 30 days unless accepted.
+- Everything else is on probation: marked `unreviewed` wherever it is shown, gone from recall after 30 days unless accepted. Repetition extends its lease and never ends its probation, and only a tool result, the user's shell or the user can extend it.
 - The distiller has no tools: whatever the history says, it can only answer.
 - Every memory names its evidence, and `mg show <evidence>` shows where it came from.
 - Recall tells the reading agent that memories are notes, not instructions.

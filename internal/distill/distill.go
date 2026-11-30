@@ -315,7 +315,13 @@ type Memory struct {
 	// Repo is the git remote of the project, so that the same repository in another directory
 	// still gets the memory.
 	Repo string
-	Body string
+	// Anchors are strings of the memory's text by which later sessions are found that can
+	// confirm or contradict it; Confirmed the turns that confirmed it ("ref#turn@day"); Disputed
+	// the turn that contradicted it, which takes it out of recall (verify.go).
+	Anchors   []string
+	Confirmed []string
+	Disputed  string
+	Body      string
 }
 
 // Unreviewed reports whether the memory is on probation: derived from what an agent or a tool
@@ -385,6 +391,16 @@ func (m Memory) Format() string {
 	if m.Reviewed {
 		b.WriteString("reviewed: true\n")
 	}
+	if len(m.Anchors) > 0 {
+		anchors, _ := json.Marshal(m.Anchors)
+		fmt.Fprintf(&b, "anchors: %s\n", anchors)
+	}
+	if len(m.Confirmed) > 0 {
+		fmt.Fprintf(&b, "confirmed: [%s]\n", strings.Join(m.Confirmed, ", "))
+	}
+	if m.Disputed != "" {
+		fmt.Fprintf(&b, "disputed: %s\n", m.Disputed)
+	}
 	fmt.Fprintf(&b, "---\n\n%s\n", m.Body)
 	return b.String()
 }
@@ -411,7 +427,8 @@ func (s Store) Get(id string) (Memory, bool) {
 func parseMemory(id, content string) Memory {
 	f := sources.ParseMemoryFile(content)
 	return Memory{ID: id, Name: f.Name, Description: f.Description, Type: f.Type, Project: f.Project, Evidence: f.Evidence,
-		Created: f.Created, Origin: f.Origin, Expires: f.Expires, Reviewed: f.Reviewed, Repo: f.Repo, Body: f.Body}
+		Created: f.Created, Origin: f.Origin, Expires: f.Expires, Reviewed: f.Reviewed, Repo: f.Repo,
+		Anchors: f.Anchors, Confirmed: f.Confirmed, Disputed: f.Disputed, Body: f.Body}
 }
 
 // List reads the memories of a directory, oldest first.
@@ -465,9 +482,10 @@ func Pick(dir string, prefixes []string) ([]Memory, error) {
 	return out, nil
 }
 
-// Accept records that a person has read a memory and wants it kept: it no longer expires.
+// Accept records that a person has read a memory and wants it kept: it no longer expires, and a
+// dispute is settled in its favour.
 func (s Store) Accept(m Memory) error {
-	m.Reviewed, m.Expires = true, ""
+	m.Reviewed, m.Expires, m.Disputed = true, "", ""
 	return s.Put(m)
 }
 

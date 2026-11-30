@@ -14,16 +14,20 @@ package sources
 //	expires: 2026-12-24T09:00:00Z  # only on what no user line backs, until mgd accept
 //	reviewed: true                 # set by mgd accept
 //	repo: github.com/dev/shop      # the project's git remote, when it has one
+//	anchors: ["5433", ".env.test"] # strings of the text by which later sessions are checked against it
+//	confirmed: [omp:0a1b2c3d-4e5f#7@2026-11-09]   # turns that showed it still holds
+//	disputed: omp:0a1b2c3d-4e5f#9  # the turn that showed it no longer holds
 //	---
 //	body
 //
 // <id> is eight hex digits and the name, so the 13 characters of a reference tell memories apart.
 // A memory is rendered as one turn of `memory` lines, like ZCode's (memory.go), with an
 // `[evidence: …]` line naming the turns it was distilled from, and an `[unreviewed, expires …]`
-// line while it is on probation. mg shows expired memories too: it searches what was written;
+// line while it is on probation or a `[disputed by …]` line once a later turn contradicted it. mg shows expired memories too: it searches what was written;
 // leaving them out of new sessions is mgd recall's job.
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,9 +70,9 @@ func memFile(path string, mtimeMs float64) ir.SourceFile {
 // MemoryFile is a parsed memory of the store.
 type MemoryFile struct {
 	Name, Description, Type, Project, Created string
-	Origin, Expires, Repo                     string
+	Origin, Expires, Repo, Disputed           string
 	Reviewed                                  bool
-	Evidence                                  []string
+	Evidence, Anchors, Confirmed              []string
 	Body                                      string
 }
 
@@ -77,9 +81,16 @@ func ParseMemoryFile(content string) MemoryFile {
 	meta, body := memoryFrontMatter(content)
 	m := MemoryFile{Name: meta["name"], Description: meta["description"], Type: meta["type"], Project: meta["project"], Created: meta["created"],
 		Origin: meta["origin"], Expires: meta["expires"], Repo: meta["repo"], Reviewed: meta["reviewed"] == "true", Body: strings.TrimSpace(body)}
-	for _, e := range strings.FieldsFunc(strings.Trim(meta["evidence"], "[]"), func(r rune) bool { return r == ',' || r == ' ' }) {
-		m.Evidence = append(m.Evidence, strings.Trim(e, `"'`))
+	list := func(value string) []string {
+		var out []string
+		for _, e := range strings.FieldsFunc(strings.Trim(value, "[]"), func(r rune) bool { return r == ',' || r == ' ' }) {
+			out = append(out, strings.Trim(e, `"'`))
+		}
+		return out
 	}
+	m.Evidence, m.Confirmed, m.Disputed = list(meta["evidence"]), list(meta["confirmed"]), meta["disputed"]
+	// anchors may hold spaces and commas, so they are written as a JSON array (which YAML reads too)
+	_ = json.Unmarshal([]byte(meta["anchors"]), &m.Anchors)
 	return m
 }
 
@@ -100,8 +111,11 @@ func (Mem) ReadRaw(f ir.SourceFile) ([]byte, error) {
 	if m.Expires != "" && !m.Reviewed {
 		probation = m.Expires
 	}
+	if m.Disputed != "" && !m.Reviewed {
+		probation = "" // one note is enough, and "disputed" is the one that matters
+	}
 	return memoryStream(memoryRecord{ID: f.Inner, File: filepath.Base(f.Path), Cwd: m.Project, MtimeMs: mtime, Name: m.Name,
-		Description: m.Description, Type: m.Type, Evidence: strings.Join(m.Evidence, " "), Probation: probation, Body: m.Body}), nil
+		Description: m.Description, Type: m.Type, Evidence: strings.Join(m.Evidence, " "), Probation: probation, Disputed: m.Disputed, Body: m.Body}), nil
 }
 
 func (a Mem) Open(f ir.SourceFile) (*ir.Session, error) {

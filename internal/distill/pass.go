@@ -32,6 +32,8 @@ import (
 //   - a `user` or `feedback` memory needs a line the user wrote; only such a memory may be global;
 //   - a memory no user line backs is live on probation: it expires after the TTL unless accepted;
 //   - a memory tied to one moment (Transient) is dropped;
+//   - a later session that touches a memory on probation is asked whether it confirms or
+//     contradicts it (verify.go);
 //   - with an embedding model, a memory that says what another one says is merged into it, and
 //     what the user said in two projects becomes global (embed.go).
 
@@ -70,10 +72,14 @@ type Report struct {
 	Added    int // memories written (new or replaced)
 	Merged   int // of them, merged into a memory that said the same
 	Promoted int // of them, made global: the user said it in two projects
-	Dropped  int // candidates that failed a check
-	Failed   int // sessions the distiller failed on
-	Skipped  int // history marked read by the first pass
-	Capped   bool
+	// Confirmed and Disputed count the memories on probation a later session spoke about
+	// (with distill.verify = "log": would have).
+	Confirmed int
+	Disputed  int
+	Dropped   int // candidates that failed a check
+	Failed    int // sessions the distiller failed on
+	Skipped   int // history marked read by the first pass
+	Capped    bool
 }
 
 // candidate is a memory as the distiller proposes it.
@@ -84,6 +90,7 @@ type candidate struct {
 	Description string   `json:"description"`
 	Body        string   `json:"body"`
 	Evidence    []string `json:"evidence"`
+	Anchors     []string `json:"anchors"`
 }
 
 // excerpt is what one call shows the distiller.
@@ -192,17 +199,39 @@ func userPrompt(p Pending, e excerpt, known []Memory) string {
 
 // parseCandidates finds the JSON array in a distiller's answer. Text around it (a code fence, a
 // sentence the model could not hold back) is tolerated; an answer without an array is an error.
-func parseCandidates(answer string) ([]candidate, error) {
+func parseCandidates(answer string) ([]candidate, error) { return parseArray[candidate](answer) }
+
+// parseArray finds the first JSON array of T in an answer.
+func parseArray[T any](answer string) ([]T, error) {
 	for i := 0; i < len(answer); i++ {
 		if answer[i] != '[' {
 			continue
 		}
-		var out []candidate
+		var out []T
 		if err := json.NewDecoder(strings.NewReader(answer[i:])).Decode(&out); err == nil {
 			return out, nil
 		}
 	}
-	return nil, fmt.Errorf("the distiller's answer holds no JSON array of memories: %s", util.Truncate(strings.TrimSpace(answer), 200))
+	return nil, fmt.Errorf("the distiller's answer holds no JSON array: %s", util.Truncate(strings.TrimSpace(answer), 200))
+}
+
+// anchorsOf keeps the anchors a memory can be checked by: strings that really are in its text,
+// long enough to mean something, at most five.
+func anchorsOf(m Memory, proposed []string) []string {
+	text := m.Description + "\n" + m.Body
+	seen := map[string]bool{}
+	var out []string
+	for _, a := range proposed {
+		a = strings.TrimSpace(a)
+		if n := len([]rune(a)); n < 3 || n > 40 || seen[a] || strings.ContainsAny(a, "\"\\\n") || !strings.Contains(text, a) {
+			continue
+		}
+		seen[a] = true
+		if out = append(out, a); len(out) == 5 {
+			break
+		}
+	}
+	return out
 }
 
 var evidenceIDRe = regexp.MustCompile(`(\d+)\.(\d+)`)
@@ -252,6 +281,9 @@ func build(p Pending, e excerpt, c candidate, now time.Time, ttl time.Duration) 
 	}
 	if what := Transient(m); what != "" {
 		return Memory{}, fmt.Errorf("tied to one moment (%s)", what)
+	}
+	if !userBacked {
+		m.Anchors = anchorsOf(m, c.Anchors) // after Validate: the text is redacted by now
 	}
 	return m, nil
 }
@@ -311,6 +343,29 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 			return rep, ctx.Err()
 		}
 		rep.Sessions++
+		if set.Distill.Verify != VerifyOff {
+			known, _ := List(store.MemoryDir())
+			if checks := touched(p, known, now); len(checks) > 0 {
+				if opt.MaxCalls > 0 && rep.Calls >= opt.MaxCalls {
+					rep.Capped = true
+					logf("stopped: %d distiller calls made, the rest waits for the next pass", rep.Calls)
+					return rep, nil
+				}
+				if opt.Tick != nil {
+					opt.Tick()
+				}
+				rep.Calls++
+				c, d, err := verify(ctx, p, checks, store, set, opt, logf)
+				rep.Confirmed, rep.Disputed = rep.Confirmed+c, rep.Disputed+d
+				if ctx.Err() != nil {
+					return rep, ctx.Err()
+				}
+				if err != nil {
+					// the memories keep their lease; this session just does not speak for them
+					logf("%s  checking %d memories failed: %v", p.Info.Ref(), len(checks), err)
+				}
+			}
+		}
 		parts := excerpts(p, set.Distill.MaxChars)
 		if len(parts) == 0 {
 			rep.Quiet++

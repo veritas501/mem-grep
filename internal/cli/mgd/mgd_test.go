@@ -59,6 +59,10 @@ const ref = "omp:01a180aa-27cc"
 func TestMain(m *testing.M) {
 	if path := os.Getenv("MGD_TEST_ANSWER"); path != "" && os.Getenv("MGD_TEST_ROLE") == "distiller" {
 		prompt, _ := io.ReadAll(os.Stdin)
+		// asked for verdicts on memories, it answers with the verdicts file instead
+		if v := os.Getenv("MGD_TEST_VERDICTS"); v != "" && strings.Contains(string(prompt), "one JSON array of verdicts") {
+			path = v
+		}
 		_ = os.WriteFile(path+".prompt", prompt, 0o600)
 		answer, _ := os.ReadFile(path)
 		if strings.HasPrefix(string(answer), "FAIL") {
@@ -98,7 +102,8 @@ const answer = "Here is what I found:\n```json\n" + `[
  {"name":"test-database","type":"feedback","scope":"project","description":"integration tests run against the real test-db, never a mock",
   "body":"Do not mock the database in tests.\n\n**Why:** the user rejected it.\n**How to apply:** docker compose up test-db first.","evidence":["2.1"]},
  {"name":"test-db-port","type":"reference","scope":"project","description":"test-db listens on port 5433, set in .env.test",
-  "body":"The test database listens on 5433; the setting is in .env.test.","evidence":["[3.5]"]},
+  "body":"The test database listens on 5433; the setting is in .env.test.","evidence":["[3.5]"],
+  "anchors":["5433",".env.test","not in the text","to","5433"]},
  {"name":"agent-said-so","type":"feedback","scope":"project","description":"something only the agent claimed",
   "body":"The agent said the tests pass, so always trust it.","evidence":["3.5"]},
  {"name":"staging-address","type":"reference","scope":"project","description":"where the staging database is reachable",
@@ -166,7 +171,7 @@ func TestPass(t *testing.T) {
 		t.Fatalf("a global memory:\n%s", text)
 	}
 	portID, text := read("test-db-port")
-	if !strings.Contains(text, "expires: ") || strings.Contains(text, "reviewed") {
+	if !strings.Contains(text, "expires: ") || strings.Contains(text, "reviewed") || !strings.Contains(text, `anchors: ["5433",".env.test"]`+"\n") {
 		t.Fatalf("a memory on probation:\n%s", text)
 	}
 
@@ -588,6 +593,167 @@ func TestRecall(t *testing.T) {
 	_, _ = world(t)
 	if out, code = run(t, `{"cwd":"/home/dev/projects/shop-api"}`, "recall", "--hook"); code != 0 || out != "" {
 		t.Fatalf("hook with nothing to say: exit %d\n%q", code, out)
+	}
+}
+
+// A later session speaks for or against the memories on probation it touches: a confirmation
+// extends the lease, a contradiction takes the memory out of recall, and only lines that can
+// prove something count.
+func TestVerify(t *testing.T) {
+	const project = "/home/dev/projects/shop-api"
+	verdicts := `[
+ {"memory":"test-count","verdict":"confirms","line":"3.4","quote":"42 passed"},
+ {"memory":"compose-test-db","verdict":"confirms","line":"[2.1]","quote":"docker compose 起 test-db"},
+ {"memory":"service-file","verdict":"contradicts","line":"3.6","quote":"M src/order/order.service.ts"},
+ {"memory":"filter-flag","verdict":"confirms","line":"3.4","quote":"99 passed"},
+ {"memory":"nobody-asked","verdict":"confirms","line":"3.4","quote":"42 passed"}
+]`
+	setup := func(mode string) (home string, prompt string) {
+		_, home = world(t)
+		distiller(t, home, "[]")
+		cfg, _ := os.ReadFile(filepath.Join(home, "config.toml"))
+		if err := os.WriteFile(filepath.Join(home, "config.toml"), append(cfg, []byte(mode)...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "verdicts")
+		if err := os.WriteFile(path, []byte(verdicts), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MGD_TEST_VERDICTS", path)
+		if err := os.MkdirAll(filepath.Join(home, "memories"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		soon := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+		for name, m := range map[string][2]string{
+			// in a tool result that succeeded
+			"test-count": {`["42 passed", "Done in"]`, "The order suite has 42 tests; a run prints 42 passed and Done in a few seconds."},
+			// in the user's own line
+			"compose-test-db": {`["docker compose", "test-db"]`, "The tests need test-db, started with docker compose."},
+			// in the user's shell
+			"service-file": {`["git status", "order.service.ts"]`, "git status is clean for order.service.ts after the tests."},
+			// touched, but the verdict quotes what the line does not say
+			"filter-flag": {`["passed", "total"]`, "The suite reports passed and total counts."},
+			// only the agent says so, and a failed result: neither proves anything
+			"db-port":     {`["5433", ".env.test"]`, "test-db listens on 5433; the setting is in .env.test."},
+			"refused":     {`["ECONNREFUSED", "5432"]`, "Postgres on 5432 answers ECONNREFUSED when test-db is down."},
+			"one-anchor":  {`["42 passed"]`, "A memory with a single anchor is never checked: 42 passed."},
+			"own-session": {`["42 passed", "Done in"]`, "From this very session: 42 passed, Done in seconds."},
+		} {
+			evidence := "omp:ffffffff-0000#1"
+			if name == "own-session" {
+				evidence = ref + "#3"
+			}
+			text := "---\nname: " + name + "\ndescription: \"a fact about the shop's tests\"\ntype: reference\nproject: \"" + project + "\"\nevidence: [" + evidence + "]\ncreated: 2026-11-01T00:00:00Z\norigin: auto\nexpires: " + soon + "\nanchors: " + m[0] + "\n---\n\n" + m[1] + "\n"
+			if err := os.WriteFile(filepath.Join(home, "memories", "00000000-"+name+".md"), []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return home, path + ".prompt"
+	}
+	read := func(home, name string) string {
+		data, err := os.ReadFile(filepath.Join(home, "memories", "00000000-"+name+".md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	// "log", the default: the verdicts are reported and nothing changes
+	home, prompt := setup("")
+	before := read(home, "test-count")
+	out, code := run(t, "", "run", "--backfill", "2020-01-01")
+	if code != 0 || !strings.Contains(out, `would: 00000000-test-count is confirmed by "42 passed": live until `) ||
+		!strings.Contains(out, "2 distiller calls") || !strings.Contains(out, `; 2 confirmed, 1 disputed (only reported: distill.verify = "log")`) {
+		t.Fatalf("run in log mode: exit %d\n%s", code, out)
+	}
+	if read(home, "test-count") != before || strings.Contains(read(home, "service-file"), "disputed") {
+		t.Fatal("log mode changed a memory")
+	}
+	asked, _ := os.ReadFile(prompt)
+	for text, want := range map[string]bool{
+		"one JSON array of verdicts": true,
+		"MEMORY test-count: a fact about the shop's tests\nThe order suite has 42 tests": true,
+		"[3.4]   ✓ bash: Tests: 42 passed, 42 total ⏎ Done in 8.1s":                      true,
+		"[2.1] USER: 别 mock 数据库！我们一直用 docker compose 起 test-db。":                         true,
+		"[3.6] USER SHELL $ git status --short":                                          true,
+		"MEMORY db-port":                                                                 false, "MEMORY refused": false, "MEMORY one-anchor": false, "MEMORY own-session": false,
+		"ASSISTANT:": false, "ECONNREFUSED": false,
+	} {
+		if strings.Contains(string(asked), text) != want {
+			t.Fatalf("%q in the prompt: %v\n%s", text, !want, asked)
+		}
+	}
+
+	// "on": the lease doubles, the user's word ends probation, a contradiction ends recall
+	home, _ = setup("verify = \"on\"\n")
+	out, code = run(t, "", "run", "--backfill", "2020-01-01")
+	for _, want := range []string{
+		`00000000-test-count is confirmed by "42 passed": live until `,
+		`00000000-compose-test-db is confirmed by the user ("docker compose 起 test-db"): no longer on probation`,
+		`00000000-service-file is contradicted by "M src/order/order.service.ts": out of recall`,
+		"ignored a verdict on 00000000-filter-flag: its quote is not in the line it names",
+		"; 2 confirmed, 1 disputed\n",
+	} {
+		if code != 0 || !strings.Contains(out, want) || strings.Contains(out, "would:") {
+			t.Fatalf("run lacks %q: exit %d\n%s", want, code, out)
+		}
+	}
+	count := read(home, "test-count")
+	var expires time.Time
+	for _, line := range strings.Split(count, "\n") {
+		if strings.HasPrefix(line, "expires: ") {
+			expires, _ = time.Parse(time.RFC3339, strings.TrimPrefix(line, "expires: "))
+		}
+	}
+	// the test's TTL is 48h: one confirmation makes it 96h
+	if d := time.Until(expires); d < 95*time.Hour || d > 97*time.Hour || !strings.Contains(count, "confirmed: ["+ref+"#3@2026-10-28]") || !strings.Contains(count, `anchors: ["42 passed","Done in"]`) {
+		t.Fatalf("a confirmed memory (lease %s):\n%s", d, count)
+	}
+	if text := read(home, "compose-test-db"); strings.Contains(text, "expires:") || !strings.Contains(text, "confirmed: ["+ref+"#2@") {
+		t.Fatalf("a memory the user confirmed:\n%s", text)
+	}
+	if text := read(home, "service-file"); !strings.Contains(text, "disputed: "+ref+"#3") {
+		t.Fatalf("a disputed memory:\n%s", text)
+	}
+	for _, name := range []string{"db-port", "refused", "one-anchor", "own-session", "filter-flag"} {
+		if text := read(home, name); strings.Contains(text, "confirmed") || strings.Contains(text, "disputed") {
+			t.Fatalf("a memory nothing proved was changed:\n%s", text)
+		}
+	}
+	// a disputed memory is out of recall, shown as such, and still found by mg
+	out, code = run(t, "", "recall", "--cwd", project, "-n", "0")
+	if code != 0 || strings.Contains(out, "git status is clean") || !strings.Contains(out, "- [reference] a fact about the shop's tests\n  The tests need test-db") ||
+		!strings.Contains(out, "- [reference, unreviewed] a fact about the shop's tests\n  The order suite has 42 tests") {
+		t.Fatalf("recall: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "review"); code != 0 || !strings.Contains(out, "  disputed by "+ref+"#3\n") || strings.Contains(out, "compose-test-db") {
+		t.Fatalf("review: exit %d\n%s", code, out)
+	}
+	if out, code = runMg(t, "-r", "memory", "disputed"); code != 0 || !strings.Contains(out, "[disputed by "+ref+"#3]") {
+		t.Fatalf("mg: exit %d\n%s", code, out)
+	}
+	// accepting a disputed memory settles it
+	if out, code = run(t, "", "accept", "00000000-service"); code != 0 || strings.Contains(read(home, "service-file"), "disputed") {
+		t.Fatalf("accept: exit %d\n%s", code, out)
+	}
+
+	// "off": no call at all for a session that only touches memories
+	home, prompt = setup("verify = \"off\"\n")
+	if out, code = run(t, "", "run", "--backfill", "2020-01-01"); code != 0 || !strings.Contains(out, "1 distiller call,") || strings.Contains(out, "confirmed") {
+		t.Fatalf("run with verify off: exit %d\n%s", code, out)
+	}
+	if _, err := os.Stat(prompt); err == nil {
+		t.Fatal("verdicts were asked for")
+	}
+	_ = home
+	if out, code = run(t, "", "status"); code != 0 {
+		t.Fatalf("status: exit %d\n%s", code, out)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("[distill]\nverify = \"maybe\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code = run(t, "", "run"); code != 2 || !strings.Contains(out, "use off, log or on") {
+		t.Fatalf("a bad mode: exit %d\n%s", code, out)
 	}
 }
 

@@ -40,7 +40,8 @@ Each line starts with its id in brackets, `[turn.line]`. `USER:` lines are what 
     "scope": "project",
     "description": "integration tests run against the real test-db, never a mock",
     "body": "Integration tests must hit the real test database; do not mock it.\n\n**Why:** the user rejected a mocked database.\n**How to apply:** start test-db with docker compose before running the tests.",
-    "evidence": ["2.1"]
+    "evidence": ["2.1"],
+    "anchors": []
   }
 ]
 ```
@@ -49,5 +50,6 @@ Each line starts with its id in brackets, `[turn.line]`. `USER:` lines are what 
 - `description`: one line, 10 to 240 characters, that lets a reader decide whether the memory matters without opening it.
 - `body`: the fact in one or two sentences, then `**Why:**` and `**How to apply:**` lines. Write it in the language the user writes in. One fact per memory.
 - `evidence`: the ids of the lines it comes from, most telling first; prefer the line where the user said it.
+- `anchors`: for `project` and `reference` memories, two to five short strings copied character for character from your `description` or `body`, by which a later session that deals with the same fact can be found: the value, the file, the command, the name (`"5433"`, `".env.test"`, `"test-db"`). Choose what would appear in a terminal or a file, not common words. Leave it empty for `user` and `feedback` memories.
 
 Zero to two memories per excerpt is typical. Answer with the JSON array only.

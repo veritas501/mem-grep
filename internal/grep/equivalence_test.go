@@ -471,8 +471,13 @@ func TestSearchEqualsReferenceOnMemStore(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "7c1d00aa-test-db-port.md"), []byte(probation), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// a memory a later turn contradicted carries a `[disputed by …]` line instead
+	disputed := strings.Replace(strings.Replace(probation, "test-db-port", "old-port", 1), "\n---\n\n", "\nanchors: [\"5433\",\"test-db\"]\nconfirmed: [omp:0a0a0a0a-1111#2@2026-11-22]\ndisputed: omp:0b0b0b0b-2222#9\n---\n\n", 1)
+	if err := os.WriteFile(filepath.Join(dir, "8d2e11bb-old-port.md"), []byte(disputed), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	files, err := sources.FilesUnder(dir)
-	if err != nil || len(files) != 2 {
+	if err != nil || len(files) != 3 {
 		t.Fatalf("%+v %v", files, err)
 	}
 	if hits := mustSearch(t, files, "unreviewed"); len(hits) != 1 || hits[0].Ref() != "mem:7c1d00aa-test#1" {
@@ -480,7 +485,8 @@ func TestSearchEqualsReferenceOnMemStore(t *testing.T) {
 	}
 	extra := []Query{
 		{Patterns: []string{"unreviewed"}}, {Patterns: []string{"expires"}}, {Patterns: []string{"2026-12-21"}}, {Patterns: []string{"[unreviewed, expires 2026"}},
-		{Patterns: []string{"origin|auto"}}, {Patterns: []string{"5433"}},
+		{Patterns: []string{"origin|auto"}}, {Patterns: []string{"5433"}}, {Patterns: []string{"disputed"}}, {Patterns: []string{"0b0b0b0b-2222#9"}},
+		{Patterns: []string{"[disputed by omp"}}, {Patterns: []string{"anchors|confirmed|0a0a0a0a"}},
 		{Patterns: []string{"pnpm"}}, {Patterns: []string{"evidence"}}, {Patterns: []string{"[evidence:"}}, {Patterns: []string{"01a180aa-27cc"}},
 		{Patterns: []string{"feedback"}}, {Patterns: []string{"prefer-pnpm.md"}}, {Patterns: []string{"script"}, Roles: []ir.Role{ir.RoleMemory}, Project: "shop"},
 		{Patterns: []string{"created|project|name"}}, {Patterns: []string{"MEMORY"}},

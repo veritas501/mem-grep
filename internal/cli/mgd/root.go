@@ -491,6 +491,8 @@ func scope(project string) string {
 // state says how far a memory is trusted.
 func state(m distill.Memory, now time.Time) string {
 	switch {
+	case m.Disputed != "" && !m.Reviewed:
+		return "  disputed by " + m.Disputed
 	case m.Unreviewed() && m.Expired(now):
 		return "  expired " + shortTime(m.Expires)
 	case m.Unreviewed():
@@ -532,7 +534,7 @@ func (a *app) memories(ids []string, keep func(distill.Memory) bool) ([]distill.
 	return out, nil
 }
 
-func onProbation(m distill.Memory) bool { return m.Unreviewed() }
+func onProbation(m distill.Memory) bool { return m.Unreviewed() || m.Disputed != "" }
 
 func reviewCmd(a *app) *cobra.Command {
 	return &cobra.Command{
@@ -723,8 +725,15 @@ read, unless --backfill says how far back to reach (--backfill 7d).`,
 			state := distill.LoadState(a.store.Home)
 			state.Record(rep, err, a.now())
 			_ = state.Save()
-			a.printf("-- %s: %d without a signal, %s, %s written, %d dropped, %d failed\n", plural(rep.Sessions, "session"), rep.Quiet,
+			a.printf("-- %s: %d without a signal, %s, %s written, %d dropped, %d failed", plural(rep.Sessions, "session"), rep.Quiet,
 				plural(rep.Calls, "distiller call"), plural(rep.Added, "memory"), rep.Dropped, rep.Failed)
+			if rep.Confirmed+rep.Disputed > 0 {
+				a.printf("; %d confirmed, %d disputed", rep.Confirmed, rep.Disputed)
+				if set.Distill.Verify != distill.VerifyOn {
+					a.printf(" (only reported: distill.verify = %q)", set.Distill.Verify)
+				}
+			}
+			a.printf("\n")
 			if err != nil {
 				return err
 			}

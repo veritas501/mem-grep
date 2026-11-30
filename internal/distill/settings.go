@@ -20,6 +20,7 @@ import (
 //	interval = "5m"                  # how often the daemon looks
 //	max_calls_per_hour = 20
 //	ttl = "720h"                     # how long a memory no user line backs stays live unreviewed
+//	verify = "log"                   # check later sessions against such memories: off, log, on
 //
 //	[embed]                          # optional: near-duplicate detection
 //	url = "http://host:8001/v1/embeddings"
@@ -47,6 +48,9 @@ type DistillSettings struct {
 	TTL             Duration `toml:"ttl"`
 	// MaxChars bounds what one call shows the distiller.
 	MaxChars int `toml:"max_chars"`
+	// Verify is whether later sessions are checked against the memories on probation: "off",
+	// "log" (judge and report, change nothing) or "on" (verify.go).
+	Verify string `toml:"verify"`
 }
 
 // Endpoint is a model served over HTTP.
@@ -94,7 +98,7 @@ func SettingsPath(home string) string { return filepath.Join(home, "config.toml"
 // unknown key is an error: a misspelt setting must not be ignored silently.
 func LoadSettings(home string) (Settings, error) {
 	s := Settings{Distill: DistillSettings{Idle: Duration(10 * time.Minute), Interval: Duration(5 * time.Minute), MaxCallsPerHour: 20,
-		TTL: Duration(30 * 24 * time.Hour), MaxChars: 30000}, Embed: Endpoint{DupThreshold: 0.75}}
+		TTL: Duration(30 * 24 * time.Hour), MaxChars: 30000, Verify: VerifyLog}, Embed: Endpoint{DupThreshold: 0.75}}
 	path := SettingsPath(home)
 	meta, err := toml.DecodeFile(path, &s)
 	if errors.Is(err, os.ErrNotExist) {
@@ -105,6 +109,9 @@ func LoadSettings(home string) (Settings, error) {
 	}
 	if extra := meta.Undecoded(); len(extra) > 0 {
 		return s, fmt.Errorf("%s: unknown setting %s", path, extra[0])
+	}
+	if v := s.Distill.Verify; v != VerifyOff && v != VerifyLog && v != VerifyOn {
+		return s, fmt.Errorf("%s: distill.verify is %q: use off, log or on", path, v)
 	}
 	if s.Distill.MaxChars < 2000 {
 		return s, fmt.Errorf("%s: distill.max_chars must be at least 2000", path)

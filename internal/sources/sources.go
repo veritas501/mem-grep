@@ -92,7 +92,7 @@ var Synthetic = []string{
 	"\x00[user ran ", "\x00  [command output: ",
 	"\x00[mode: ", "\x00[message from another agent: ", "[image]", "\n[file: ", "\n",
 	// memory files: "MEMORY file [type]: description"
-	"\x00MEMORY ", " [", "]: ", "\x00[evidence: ", "\x00[unreviewed, expires ",
+	"\x00MEMORY ", " [", "]: ", "\x00[evidence: ", "\x00[unreviewed, expires ", "\x00[disputed by ",
 	// util.Truncate / Tail / TruncateMiddle (the omitted count is digits: see grep.skippable)
 	"…\x00", "\x00…", "\n…[", " chars omitted]…\n",
 	// util.Redact

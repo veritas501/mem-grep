@@ -126,7 +126,7 @@ func Recall(ctx context.Context, store Store, opt RecallOptions) (out []Memory, 
 	}
 	root, repo := GitRoot(opt.Cwd), Repo(opt.Cwd)
 	for _, m := range all {
-		if m.Unreviewed() && m.Expired(opt.Now) {
+		if (m.Unreviewed() && m.Expired(opt.Now)) || (m.Disputed != "" && !m.Reviewed) {
 			continue
 		}
 		if m.Project == "" || within(opt.Cwd, m.Project) || (root != "" && within(m.Project, root)) || (repo != "" && m.Repo == repo) {

@@ -90,7 +90,7 @@ Flags, output format, JSON lines, exit codes and recipes: [docs/mem-grep.md](doc
 
 ## Distilling memories (`mgd`)
 
-`mgd` is the second binary. In the background it turns sessions that are over into memories: a headless agent reads the turns where something was probably learned, mgd checks what it proposes, and the memories reach later sessions through `mg -r memory` and `mgd recall`. What the user said goes live; what an agent or a tool said is live on probation and expires unless accepted.
+`mgd` is the second binary. In the background it turns sessions that are over into memories: a headless agent reads the turns where something was probably learned, mgd checks what it proposes, and the memories reach later sessions through `mg -r memory` and `mgd recall`. What the user said goes live; what an agent or a tool said is live on probation: it expires unless later sessions confirm it, and leaves at once when one contradicts it.
 
 ```bash
 mgd daemon                      # a pass every few minutes (mgd service install: as a systemd user service)
