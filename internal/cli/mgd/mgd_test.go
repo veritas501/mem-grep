@@ -276,6 +276,74 @@ func TestLockAndSettings(t *testing.T) {
 	}
 }
 
+// The daemon runs passes on its own, keeps within its hourly budget and reports where it stands.
+func TestDaemonAndStatus(t *testing.T) {
+	_, home := world(t)
+	distiller(t, home, answer)
+	out, code := run(t, "", "status")
+	if code != 0 || !strings.Contains(out, "daemon     not running") || !strings.Contains(out, "last pass  none yet") || !strings.Contains(out, "no pass has run yet") {
+		t.Fatalf("status before: exit %d\n%s", code, out)
+	}
+	// the first pass, by hand: it reaches back over the fixture session but selects nothing, so
+	// the distilling is left to the daemon
+	if out, code = run(t, "", "run", "--backfill", "2020-01-01", "-p", "nowhere"); code != 1 || !strings.Contains(out, "0 earlier sessions marked read") {
+		t.Fatalf("first pass: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "status"); code != 0 || !strings.Contains(out, "pending    1 session, 5 unread turns") {
+		t.Fatalf("status with work: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "daemon", "--interval", "10ms", "--passes", "2"); code != 0 || !strings.Contains(out, "mgd daemon running") {
+		t.Fatalf("daemon: exit %d\n%s", code, out)
+	}
+	log, _ := os.ReadFile(filepath.Join(home, "mgd.log"))
+	for _, want := range []string{"daemon started", "-test-database  [feedback]", "pass: 1 sessions, 0 without a signal, 1 distiller calls, 4 memories written, 3 dropped, 0 failed", "daemon stopped"} {
+		if !strings.Contains(string(log), want) {
+			t.Fatalf("log lacks %q:\n%s", want, log)
+		}
+	}
+	if strings.Count(string(log), "pass: ") != 1 {
+		t.Fatalf("a pass with nothing to do is not logged:\n%s", log)
+	}
+	out, code = run(t, "", "status")
+	if code != 0 || !strings.Contains(out, "daemon     not running") || !strings.Contains(out, "calls      1 in the last hour (limit 20)") ||
+		!strings.Contains(out, "pending    0 sessions, 0 unread turns") || !strings.Contains(out, "memories   4: 2 on probation (2 expire within a week), 0 expired") {
+		t.Fatalf("status after: exit %d\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(home, "daemon.lock")); err == nil {
+		t.Fatal("the daemon's lock was not released")
+	}
+
+	// the hour's budget: with it used up the daemon makes no call
+	_, home = world(t)
+	distiller(t, home, answer)
+	cfg, _ := os.ReadFile(filepath.Join(home, "config.toml"))
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), append(cfg, []byte("max_calls_per_hour = 1\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Now().UTC().Format(time.RFC3339)
+	if err := os.WriteFile(filepath.Join(home, "state.json"), []byte(`{"calls":["`+stamp+`"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run(t, "", "run", "--backfill", "2020-01-01", "-p", "nowhere")
+	if out, code = run(t, "", "daemon", "--interval", "10ms", "--passes", "1"); code != 0 {
+		t.Fatalf("daemon: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "list"); code != 1 {
+		t.Fatalf("the budget was ignored: exit %d\n%s", code, out)
+	}
+
+	// one daemon per home
+	if err := os.WriteFile(filepath.Join(home, "daemon.lock"), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code = run(t, "", "daemon", "--passes", "1"); code != 2 || !strings.Contains(out, "a daemon is already running") {
+		t.Fatalf("second daemon: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "status"); code != 0 || !strings.Contains(out, fmt.Sprintf("running (pid %d)", os.Getpid())) {
+		t.Fatalf("status: exit %d\n%s", code, out)
+	}
+}
+
 // Looking at the work and writing a memory by hand: no model involved.
 func TestByHand(t *testing.T) {
 	sessions, home := world(t)

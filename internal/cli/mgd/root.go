@@ -32,7 +32,9 @@ shows a distiller (a headless pi of its own) the turns where something probably 
 every memory it proposes and keeps what passes. What the user said goes live; what an agent or a
 tool said goes live on probation and expires unless it is accepted.
 
+  mgd daemon                           stay in the background, a pass every few minutes
   mgd run                              one pass now
+  mgd status                           the daemon, the last pass, what is waiting
   mgd list / mgd review                the memories; those on probation
   mgd accept ID… | --all               keep memories for good
   mgd reject ID… / mgd rm ID…          delete them
@@ -88,7 +90,7 @@ func NewRoot() *cobra.Command {
 	}
 	root.SetVersionTemplate(version.String("mgd") + "\n")
 	root.CompletionOptions.DisableDefaultCmd = true
-	root.AddCommand(runCmd(a), pendingCmd(a), readCmd(a), markCmd(a), addCmd(a), reviewCmd(a), acceptCmd(a), rejectCmd(a), listCmd(a), rmCmd(a),
+	root.AddCommand(runCmd(a), daemonCmd(a), statusCmd(a), serviceCmd(a), pendingCmd(a), readCmd(a), markCmd(a), addCmd(a), reviewCmd(a), acceptCmd(a), rejectCmd(a), listCmd(a), rmCmd(a),
 		&cobra.Command{Use: "version", Short: "Print the build identity", Args: cobra.NoArgs, Run: func(cmd *cobra.Command, _ []string) {
 			fmt.Fprintln(cmd.OutOrStdout(), version.String("mgd"))
 		}})
@@ -714,6 +716,9 @@ read, unless --backfill says how far back to reach (--backfill 7d).`,
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 			defer stop()
 			rep, err := distill.Pass(ctx, files, a.store, set, opt)
+			state := distill.LoadState(a.store.Home)
+			state.Record(rep, err, a.now())
+			_ = state.Save()
 			a.printf("-- %s: %d without a signal, %s, %s written, %d dropped, %d failed\n", plural(rep.Sessions, "session"), rep.Quiet,
 				plural(rep.Calls, "distiller call"), plural(rep.Added, "memory"), rep.Dropped, rep.Failed)
 			if err != nil {
