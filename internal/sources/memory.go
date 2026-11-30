@@ -30,6 +30,7 @@ type memoryRecord struct {
 	Type          string // user | feedback | project | reference
 	OriginSession string
 	Evidence      string // references to the turns a distilled memory came from, space-separated
+	Probation     string // when an unreviewed distilled memory expires; "" for any other memory
 	Body          string
 }
 
@@ -40,7 +41,7 @@ func memoryStream(m memoryRecord) []byte {
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(map[string]any{"type": "memory", "id": m.ID, "file": m.File, "project": m.Project, "cwd": m.Cwd, "mtime": m.MtimeMs,
 		"name": m.Name, "description": m.Description, "memory_type": m.Type, "origin_session": m.OriginSession})
-	_ = enc.Encode(map[string]any{"type": "memory_body", "text": m.Body, "evidence": m.Evidence})
+	_ = enc.Encode(map[string]any{"type": "memory_body", "text": m.Body, "evidence": m.Evidence, "probation": m.Probation})
 	return buf.Bytes()
 }
 
@@ -80,6 +81,9 @@ func openMemory(s *ir.Session, read jsonlRead) *ir.Session {
 			}
 			if e := str(r.obj, "evidence"); e != "" {
 				line("[evidence: "+e+"]", false)
+			}
+			if p := str(r.obj, "probation"); p != "" {
+				line("[unreviewed, expires "+p+"]", false)
 			}
 		}
 	}

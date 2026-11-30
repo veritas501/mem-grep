@@ -466,11 +466,21 @@ func TestSearchEqualsReferenceOnMemStore(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "3fa91c2e-prefer-pnpm.md"), []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// a memory on probation carries an `[unreviewed, expires …]` line
+	probation := "---\nname: test-db-port\ndescription: \"test-db listens on 5433\"\ntype: reference\nproject: \"/home/dev/shop\"\nevidence: [omp:01a180aa-27cc#3]\ncreated: 2026-11-21T08:00:00Z\norigin: auto\nexpires: 2026-12-21T08:00:00Z\n---\n\nThe test database listens on 5433.\n"
+	if err := os.WriteFile(filepath.Join(dir, "7c1d00aa-test-db-port.md"), []byte(probation), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	files, err := sources.FilesUnder(dir)
-	if err != nil || len(files) != 1 {
+	if err != nil || len(files) != 2 {
 		t.Fatalf("%+v %v", files, err)
 	}
+	if hits := mustSearch(t, files, "unreviewed"); len(hits) != 1 || hits[0].Ref() != "mem:7c1d00aa-test#1" {
+		t.Fatalf("%+v", hits)
+	}
 	extra := []Query{
+		{Patterns: []string{"unreviewed"}}, {Patterns: []string{"expires"}}, {Patterns: []string{"2026-12-21"}}, {Patterns: []string{"[unreviewed, expires 2026"}},
+		{Patterns: []string{"origin|auto"}}, {Patterns: []string{"5433"}},
 		{Patterns: []string{"pnpm"}}, {Patterns: []string{"evidence"}}, {Patterns: []string{"[evidence:"}}, {Patterns: []string{"01a180aa-27cc"}},
 		{Patterns: []string{"feedback"}}, {Patterns: []string{"prefer-pnpm.md"}}, {Patterns: []string{"script"}, Roles: []ir.Role{ir.RoleMemory}, Project: "shop"},
 		{Patterns: []string{"created|project|name"}}, {Patterns: []string{"MEMORY"}},

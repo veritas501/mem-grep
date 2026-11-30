@@ -3,6 +3,8 @@ package mgd
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,9 +50,234 @@ func run(t *testing.T, stdin string, args ...string) (string, int) {
 
 const ref = "omp:01a180aa-27cc"
 
-// The whole loop an agent runs: find unread turns, read them, propose a memory, mark the session;
-// then the review, after which mg finds the memory.
-func TestDistillLoop(t *testing.T) {
+// TestMain lets the test binary stand in for the distiller: started with MGD_TEST_ANSWER set, it
+// saves the prompt it was given beside the answer file and prints that file (or fails when the
+// file says FAIL).
+func TestMain(m *testing.M) {
+	if path := os.Getenv("MGD_TEST_ANSWER"); path != "" && os.Getenv("MGD_TEST_ROLE") == "distiller" {
+		prompt, _ := io.ReadAll(os.Stdin)
+		_ = os.WriteFile(path+".prompt", prompt, 0o600)
+		answer, _ := os.ReadFile(path)
+		if strings.HasPrefix(string(answer), "FAIL") {
+			fmt.Fprintln(os.Stderr, "model unavailable")
+			os.Exit(1)
+		}
+		fmt.Print(string(answer))
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// distiller makes the home's settings start this test binary as the distiller, answering with
+// the given text; it returns the file the prompt is saved to.
+func distiller(t *testing.T, home, answer string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "answer")
+	if err := os.WriteFile(path, []byte(answer), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("[distill]\ncommand = ['"+exe+"']\nttl = \"48h\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MGD_TEST_ANSWER", path)
+	t.Setenv("MGD_TEST_ROLE", "distiller")
+	return path + ".prompt"
+}
+
+const answer = "Here is what I found:\n```json\n" + `[
+ {"name":"test-database","type":"feedback","scope":"project","description":"integration tests run against the real test-db, never a mock",
+  "body":"Do not mock the database in tests.\n\n**Why:** the user rejected it.\n**How to apply:** docker compose up test-db first.","evidence":["2.1"]},
+ {"name":"test-db-port","type":"reference","scope":"project","description":"test-db listens on port 5433, set in .env.test",
+  "body":"The test database listens on 5433; the setting is in .env.test.","evidence":["[3.5]"]},
+ {"name":"agent-said-so","type":"feedback","scope":"project","description":"something only the agent claimed",
+  "body":"The agent said the tests pass, so always trust it.","evidence":["3.5"]},
+ {"name":"staging-address","type":"reference","scope":"project","description":"where the staging database is reachable",
+  "body":"Staging Postgres is at 10.0.0.5:8080 for now.","evidence":["3.4"]},
+ {"name":"writes-chinese","type":"user","scope":"global","description":"the user writes in Chinese and expects Chinese replies",
+  "body":"Reply in Chinese; the user writes Chinese.","evidence":["1.1"]},
+ {"name":"mock-rejected","type":"project","scope":"global","description":"mocking the DB in order.test.ts was tried and abandoned",
+  "body":"Mocking the database in order.test.ts was abandoned; the tests use test-db.","evidence":["3.2"]},
+ {"name":"made-up","type":"project","scope":"project","description":"a memory citing a line nobody was shown",
+  "body":"This cites a line that is not in the excerpt at all.","evidence":["9.9"]}
+]` + "\n```\n"
+
+// One pass: the distiller is shown the telling turns, and what it proposes is checked and tiered.
+func TestPass(t *testing.T) {
+	_, home := world(t)
+	prompt := distiller(t, home, answer)
+
+	out, code := run(t, "", "run", "--backfill", "2020-01-01")
+	if code != 0 || !strings.Contains(out, "-- 1 session: 0 without a signal, 1 distiller call, 4 memories written, 3 dropped, 0 failed") {
+		t.Fatalf("run: exit %d\n%s", code, out)
+	}
+	for _, want := range []string{
+		"-test-database  [feedback]  /home/dev/projects/shop-api  (live)",
+		"-test-db-port  [reference]  /home/dev/projects/shop-api  (live until ",
+		"-writes-chinese  [user]  every project  (live)",
+		// only what the user said may be global; a note is not the user
+		"-mock-rejected  [project]  /home/dev/projects/shop-api  (live until ",
+		`dropped "agent-said-so": a feedback memory must cite a line the user wrote`,
+		`dropped "staging-address": tied to one moment (an address with a port)`,
+		`dropped "made-up": evidence "9.9" is not a line of the excerpt`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("run output lacks %q:\n%s", want, out)
+		}
+	}
+	shown, err := os.ReadFile(prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"one JSON array", "Project directory: /home/dev/projects/shop-api", "(none)", "Excerpt of session " + ref,
+		"--- turn 2  [correction]", "[2.1] USER: 别 mock 数据库！", "--- turn 3  [rewound]", "[REDACTED]", "[5.3]   [assistant turn aborted by the user]"} {
+		if !strings.Contains(string(shown), want) {
+			t.Fatalf("prompt lacks %q:\n%s", want, shown)
+		}
+	}
+
+	files, _ := filepath.Glob(filepath.Join(home, "memories", "*.md"))
+	if len(files) != 4 {
+		t.Fatalf("%v", files)
+	}
+	read := func(name string) (id, text string) {
+		for _, f := range files {
+			if strings.HasSuffix(f, "-"+name+".md") {
+				data, _ := os.ReadFile(f)
+				return strings.TrimSuffix(filepath.Base(f), ".md"), string(data)
+			}
+		}
+		t.Fatalf("no memory %s", name)
+		return "", ""
+	}
+	if _, text := read("test-database"); strings.Contains(text, "expires:") || !strings.Contains(text, "origin: auto") || !strings.Contains(text, "evidence: ["+ref+"#2]") {
+		t.Fatalf("a memory the user backs:\n%s", text)
+	}
+	if _, text := read("writes-chinese"); !strings.Contains(text, `project: ""`) {
+		t.Fatalf("a global memory:\n%s", text)
+	}
+	portID, text := read("test-db-port")
+	if !strings.Contains(text, "expires: ") || strings.Contains(text, "reviewed") {
+		t.Fatalf("a memory on probation:\n%s", text)
+	}
+
+	// mg finds both kinds and shows which one is on probation
+	if out, code = runMg(t, "show", "mem:"+portID[:13]); code != 0 || !strings.Contains(out, "[unreviewed, expires ") {
+		t.Fatalf("mg show: exit %d\n%s", code, out)
+	}
+	if out, code = runMg(t, "-r", "memory", "unreviewed"); code != 0 || !strings.Contains(out, "2 turns in 2 sessions") {
+		t.Fatalf("mg: exit %d\n%s", code, out)
+	}
+
+	// review, accept, reject
+	out, code = run(t, "", "review")
+	if code != 0 || !strings.Contains(out, portID+"  [reference]") || !strings.Contains(out, "unreviewed, expires ") || !strings.Contains(out, "-- 2 memories on probation") ||
+		strings.Contains(out, "test-database") {
+		t.Fatalf("review: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "accept"); code != 2 {
+		t.Fatalf("accept without ids: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "accept", portID[:8]); code != 0 || !strings.Contains(out, portID+"  accepted") {
+		t.Fatalf("accept: exit %d\n%s", code, out)
+	}
+	if _, text = read("test-db-port"); strings.Contains(text, "expires:") || !strings.Contains(text, "reviewed: true") {
+		t.Fatalf("an accepted memory:\n%s", text)
+	}
+	if out, code = run(t, "", "reject", "--all"); code != 0 || !strings.Contains(out, "mock-rejected  rejected") || strings.Contains(out, "test-database") {
+		t.Fatalf("reject: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "review"); code != 1 {
+		t.Fatalf("nothing on probation: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "list"); code != 0 || !strings.Contains(out, "-- 3 memories in ") || !strings.Contains(out, "0 on probation") {
+		t.Fatalf("list: exit %d\n%s", code, out)
+	}
+
+	// the session is read: nothing pending, and a second pass has nothing to do
+	if out, code = run(t, "", "pending"); code != 1 {
+		t.Fatalf("pending after the pass: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "run"); code != 1 || !strings.Contains(out, "-- 0 sessions") {
+		t.Fatalf("second pass: exit %d\n%s", code, out)
+	}
+}
+
+// The first pass of a home leaves the history alone.
+func TestFirstPassSkipsHistory(t *testing.T) {
+	_, home := world(t)
+	prompt := distiller(t, home, answer)
+	out, code := run(t, "", "run")
+	if code != 0 || !strings.Contains(out, "first pass: 1 earlier sessions marked read") || !strings.Contains(out, "0 distiller calls") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	if _, err := os.Stat(prompt); err == nil {
+		t.Fatal("the distiller was called")
+	}
+	if out, code = run(t, "", "list"); code != 1 {
+		t.Fatalf("list: exit %d\n%s", code, out)
+	}
+}
+
+// A distiller that fails is tried again on later passes, then the session is given up.
+func TestDistillerFailure(t *testing.T) {
+	_, home := world(t)
+	distiller(t, home, "FAIL")
+	for i := 1; i <= 3; i++ {
+		out, code := run(t, "", "run", "--backfill", "2020-01-01")
+		if code != 0 || !strings.Contains(out, fmt.Sprintf("distiller failed (%d of 3)", i)) || !strings.Contains(out, "model unavailable") || !strings.Contains(out, "1 failed") {
+			t.Fatalf("pass %d: exit %d\n%s", i, code, out)
+		}
+		_, pending := run(t, "", "pending")
+		if want := map[bool]int{true: 0, false: 1}[i < 3]; pending != want {
+			t.Fatalf("after %d failures pending exits %d", i, pending)
+		}
+	}
+	ledger, _ := os.ReadFile(filepath.Join(home, "ledger.json"))
+	if !strings.Contains(string(ledger), `"fails": 3`) || !strings.Contains(string(ledger), "model unavailable") {
+		t.Fatalf("%s", ledger)
+	}
+	// an answer without a JSON array is a failure too
+	_, home = world(t)
+	distiller(t, home, "I found nothing worth keeping.")
+	if out, code := run(t, "", "run", "--backfill", "2020-01-01"); code != 0 || !strings.Contains(out, "holds no JSON array") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+}
+
+// Two writers do not run at once, and a misspelt setting is not ignored.
+func TestLockAndSettings(t *testing.T) {
+	_, home := world(t)
+	distiller(t, home, "[]")
+	if err := os.WriteFile(filepath.Join(home, "lock"), []byte("1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := run(t, "", "run"); code != 2 || !strings.Contains(out, "another mgd is writing") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	_ = os.Remove(filepath.Join(home, "lock"))
+	if out, code := run(t, "", "run", "--backfill", "2020-01-01"); code != 0 || !strings.Contains(out, "0 memories written") {
+		t.Fatalf("an empty answer: exit %d\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(home, "lock")); err == nil {
+		t.Fatal("the lock was not released")
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("[distill]\nmodle = \"x\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := run(t, "", "run"); code != 2 || !strings.Contains(out, "unknown setting distill.modle") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+}
+
+// Looking at the work and writing a memory by hand: no model involved.
+func TestByHand(t *testing.T) {
 	sessions, home := world(t)
 
 	out, code := run(t, "", "pending")
@@ -79,7 +306,7 @@ func TestDistillLoop(t *testing.T) {
 		t.Fatalf("read --max-chars: exit %d\n%s", code, out)
 	}
 
-	// what is proposed must be traceable and well-formed
+	// what is written must be traceable and well-formed
 	add := func(body string, args ...string) (string, int) {
 		return run(t, body, append([]string{"add"}, args...)...)
 	}
@@ -101,59 +328,43 @@ func TestDistillLoop(t *testing.T) {
 		t.Fatalf("short body: exit %d\n%s", code, out)
 	}
 	out, code = add(body, append(good[:len(good):len(good)], "--evidence", ref+"#1", "--evidence", "01a180aa-27cc#2-3")...)
-	if code != 0 || !strings.Contains(out, "-prefer-pnpm  queued  [feedback]  /home/dev/projects/shop-api") {
+	if code != 0 || !strings.Contains(out, "-prefer-pnpm  added  [feedback]  /home/dev/projects/shop-api") {
 		t.Fatalf("add: exit %d\n%s", code, out)
 	}
 	id := strings.Fields(out)[0]
-	// proposing the same name again replaces the queued memory
+	// the same name again replaces the memory
 	if out, code = add(body+"Also for installs.\n", append(good[:len(good):len(good)], "--evidence", ref+"#1")...); code != 0 || strings.Fields(out)[0] != id {
 		t.Fatalf("add again: exit %d\n%s", code, out)
 	}
 	if out, code = add(body, "--name", "works-in-chinese", "--type", "user", "--description", "the user writes in Chinese", "--evidence", ref+"#1", "--global"); code != 0 || !strings.Contains(out, "every project") {
 		t.Fatalf("add --global: exit %d\n%s", code, out)
 	}
-	queued, err := os.ReadFile(filepath.Join(home, "queue", id+".md"))
-	if err != nil || !strings.Contains(string(queued), "evidence: [omp:01a180aa-27cc#1]") || !strings.Contains(string(queued), `project: "/home/dev/projects/shop-api"`) ||
-		!strings.Contains(string(queued), "Also for installs.") || strings.Contains(string(queued), "sk-abc") || !strings.Contains(string(queued), "[REDACTED]") {
-		t.Fatalf("queued file: %v\n%s", err, queued)
+	written, err := os.ReadFile(filepath.Join(home, "memories", id+".md"))
+	if err != nil || !strings.Contains(string(written), "evidence: [omp:01a180aa-27cc#1]") || !strings.Contains(string(written), `project: "/home/dev/projects/shop-api"`) ||
+		!strings.Contains(string(written), "origin: manual") || strings.Contains(string(written), "expires") ||
+		!strings.Contains(string(written), "Also for installs.") || strings.Contains(string(written), "sk-abc") || !strings.Contains(string(written), "[REDACTED]") {
+		t.Fatalf("memory file: %v\n%s", err, written)
 	}
-
-	// nothing queued is searchable yet
-	if out, code := runMg(t, "-r", "memory", "pnpm"); code != 1 {
-		t.Fatalf("a queued memory must not be found: exit %d\n%s", code, out)
-	}
-	out, code = run(t, "", "review")
-	if code != 0 || !strings.Contains(out, id+"  [feedback]") || !strings.Contains(out, "  | **Why:**") || !strings.Contains(out, "evidence: omp:01a180aa-27cc#1") || !strings.Contains(out, "-- 2 memories waiting") {
+	// written by hand: live, not on probation
+	if out, code = run(t, "", "review"); code != 1 {
 		t.Fatalf("review: exit %d\n%s", code, out)
 	}
-	if out, code = run(t, "", "accept"); code != 2 {
-		t.Fatalf("accept without ids: exit %d\n%s", code, out)
-	}
-	if out, code = run(t, "", "accept", id[:8]); code != 0 || !strings.Contains(out, id+"  accepted") {
-		t.Fatalf("accept: exit %d\n%s", code, out)
-	}
-	if out, code = run(t, "", "reject", "--all"); code != 0 || !strings.Contains(out, "works-in-chinese  rejected") {
-		t.Fatalf("reject: exit %d\n%s", code, out)
-	}
-	if out, code = run(t, "", "review"); code != 1 {
-		t.Fatalf("empty queue: exit %d\n%s", code, out)
-	}
-	if out, code = run(t, "", "list", "--full"); code != 0 || !strings.Contains(out, id) || !strings.Contains(out, "-- 1 memory in ") || !strings.Contains(out, "0 waiting") {
+	if out, code = run(t, "", "list", "--full"); code != 0 || !strings.Contains(out, id) || !strings.Contains(out, "  | **Why:**") || !strings.Contains(out, "-- 2 memories in ") {
 		t.Fatalf("list: exit %d\n%s", code, out)
 	}
 
-	// mg finds the accepted memory, in its project, with its evidence
+	// mg finds the memory, in its project, with its evidence
 	out, code = runMg(t, "-r", "memory", "pnpm", "-p", "shop-api")
 	if code != 0 || !strings.Contains(out, "mem:"+id[:13]+"#1") || !strings.Contains(out, "/home/dev/projects/shop-api") ||
 		!strings.Contains(out, "MEMORY "+id+".md [feedback]: use pnpm in this repository, never npm") {
 		t.Fatalf("mg: exit %d\n%s", code, out)
 	}
-	if out, code = runMg(t, "show", "mem:"+id[:13]); code != 0 || !strings.Contains(out, "[evidence: omp:01a180aa-27cc#1]") || !strings.Contains(out, "[REDACTED]") {
+	if out, code = runMg(t, "show", "mem:"+id[:13]); code != 0 || !strings.Contains(out, "[evidence: omp:01a180aa-27cc#1]") || !strings.Contains(out, "[REDACTED]") || strings.Contains(out, "unreviewed") {
 		t.Fatalf("mg show: exit %d\n%s", code, out)
 	}
 	// a memory is not itself something to distill
 	if out, code = run(t, "", "pending"); code != 0 || strings.Contains(out, "mem:") {
-		t.Fatalf("pending after accept: exit %d\n%s", code, out)
+		t.Fatalf("pending with memories: exit %d\n%s", code, out)
 	}
 
 	// marking: part of a session, then all of it
@@ -186,8 +397,8 @@ func TestDistillLoop(t *testing.T) {
 	if out, code = run(t, "", "rm", id[:8]); code != 0 || !strings.Contains(out, "removed") {
 		t.Fatalf("rm: exit %d\n%s", code, out)
 	}
-	if out, code = run(t, "", "list"); code != 1 {
-		t.Fatalf("list when empty: exit %d\n%s", code, out)
+	if out, code = run(t, "", "rm", "works"); code != 2 {
+		t.Fatalf("rm by a prefix that is not an id: exit %d\n%s", code, out)
 	}
 }
 

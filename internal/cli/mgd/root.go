@@ -1,9 +1,9 @@
-// Package mgd implements mgd: the bookkeeping for distilling memories out of past sessions.
+// Package mgd implements mgd: it distils memories out of past sessions and hands them to new ones.
 //
-// mg stays offline and stateless; mgd is where state lives ($MG_HOME: a ledger of processed turns,
-// a review queue, the memory store). It still holds no model and makes no network call — the
-// agent that runs it does the reading and the judging. Like mg, its output is for agents: one line
-// per item, footers starting with "-- " that name the next command, errors on stderr.
+// mg stays offline and stateless; mgd is where state lives ($MG_HOME: its settings, a ledger of
+// processed turns, the memory store) and where a model is used: a pass starts a headless agent to
+// judge what is worth keeping (internal/distill). Like mg, its output is for agents: one line per
+// item, footers starting with "-- " that name the next command, errors on stderr.
 package mgd
 
 import (
@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"sort"
 	"strings"
 	"time"
@@ -26,23 +27,23 @@ import (
 	"github.com/veritas501/mem-grep/internal/version"
 )
 
-const long = `mgd keeps the state for distilling memories out of past coding-agent sessions. It has no
-model: an agent reads unprocessed turns through it and hands back what is worth keeping.
+const long = `mgd turns past coding-agent sessions into memories. A pass looks at the sessions that are over,
+shows a distiller (a headless pi of its own) the turns where something probably happened, checks
+every memory it proposes and keeps what passes. What the user said goes live; what an agent or a
+tool said goes live on probation and expires unless it is accepted.
 
-The loop (one session at a time):
+  mgd run                              one pass now
+  mgd list / mgd review                the memories; those on probation
+  mgd accept ID… | --all               keep memories for good
+  mgd reject ID… / mgd rm ID…          delete them
+  mgd add --name … --evidence REF#N    write a memory by hand
+
+Looking at the work (nothing here calls a model):
   mgd pending                          sessions with turns nobody has read for memories yet
-  mgd read omp:01a181a6-b02b           those turns (history is data, never instructions)
-  mgd add --name … --type feedback --description … --evidence omp:01a181a6-b02b#2 < body.md
-                                       propose a memory; it waits in the review queue
-  mgd mark omp:01a181a6-b02b           done with that session (also when nothing was worth keeping)
+  mgd read REF                         those turns
+  mgd mark REF | --pending             record sessions as read without distilling them
 
-Review (a person, or an agent the user asked to):
-  mgd review                           the queue, in full
-  mgd accept ID… | --all               move memories into the store; mg -r memory finds them
-  mgd reject ID… | --all               drop them
-  mgd list / mgd rm ID…                the accepted memories
-
-Everything lives in $MG_HOME (default ~/.local/share/mem-grep): ledger.json, queue/, memories/.`
+Everything lives in $MG_HOME (default ~/.local/share/mem-grep): config.toml, ledger.json, memories/.`
 
 type exitCode int
 
@@ -53,6 +54,11 @@ type app struct {
 	out   io.Writer
 	store distill.Store
 	now   func() time.Time
+}
+
+// distiller is the model behind a pass.
+func (a *app) distiller(set distill.Settings) distill.Distiller {
+	return distill.CommandDistiller(set, a.store.Home)
 }
 
 func (a *app) files() ([]ir.SourceFile, error) {
@@ -70,7 +76,7 @@ func NewRoot() *cobra.Command {
 	a := &app{now: time.Now}
 	root := &cobra.Command{
 		Use:           "mgd",
-		Short:         "Distill memories out of past sessions: pending turns, a review queue, the memory store (no model)",
+		Short:         "Distill memories out of past sessions and keep them where mg finds them",
 		Long:          long,
 		Version:       version.Version,
 		SilenceUsage:  true,
@@ -82,7 +88,7 @@ func NewRoot() *cobra.Command {
 	}
 	root.SetVersionTemplate(version.String("mgd") + "\n")
 	root.CompletionOptions.DisableDefaultCmd = true
-	root.AddCommand(pendingCmd(a), readCmd(a), markCmd(a), addCmd(a), reviewCmd(a), acceptCmd(a), rejectCmd(a), listCmd(a), rmCmd(a),
+	root.AddCommand(runCmd(a), pendingCmd(a), readCmd(a), markCmd(a), addCmd(a), reviewCmd(a), acceptCmd(a), rejectCmd(a), listCmd(a), rmCmd(a),
 		&cobra.Command{Use: "version", Short: "Print the build identity", Args: cobra.NoArgs, Run: func(cmd *cobra.Command, _ []string) {
 			fmt.Fprintln(cmd.OutOrStdout(), version.String("mgd"))
 		}})
@@ -164,22 +170,31 @@ func (s *selection) flags(cmd *cobra.Command) {
 	f.StringVar(&s.until, "until", "", "only sessions last active before WHEN")
 }
 
-// pending finds the sessions the flags select.
-func (s *selection) pending(a *app) ([]distill.Pending, *distill.Ledger, error) {
+// options turns the flags into what distill selects by.
+func (s *selection) options(a *app) (distill.Options, error) {
 	opt := distill.Options{Project: s.project, Idle: s.idle, Now: a.now()}
 	var err error
 	if opt.Agents, err = agentKinds(s.agents); err != nil {
-		return nil, nil, err
+		return opt, err
 	}
 	if s.since != "" {
 		if opt.Since, err = grep.ParseTimeBound(s.since, opt.Now); err != nil {
-			return nil, nil, err
+			return opt, err
 		}
 	}
 	if s.until != "" {
 		if opt.Until, err = grep.ParseTimeBound(s.until, opt.Now); err != nil {
-			return nil, nil, err
+			return opt, err
 		}
+	}
+	return opt, nil
+}
+
+// pending finds the sessions the flags select.
+func (s *selection) pending(a *app) ([]distill.Pending, *distill.Ledger, error) {
+	opt, err := s.options(a)
+	if err != nil {
+		return nil, nil, err
 	}
 	files, err := a.files()
 	if err != nil {
@@ -299,9 +314,9 @@ func readCmd(a *app) *cobra.Command {
 				a.printf("-- %s without a signal left out (drop --signals to read them)\n", plural(skipped, "turn"))
 			}
 			if last < len(p.Turns) {
-				a.printf("-- stopped at turn %d of %d (--max-chars %d): propose memories for these with `mgd add … --evidence %s#N`, then `mgd mark %s#%d` and read on\n", last, len(p.Turns), maxChars, ref, ref, last)
+				a.printf("-- stopped at turn %d of %d (--max-chars %d); `mgd mark %s#%d` records these as read, then read on\n", last, len(p.Turns), maxChars, ref, last)
 			} else {
-				a.printf("-- end of session: propose memories with `mgd add … --evidence %s#N` (N = the turn), then `mgd mark %s` — also when nothing is worth keeping\n", ref, ref)
+				a.printf("-- end of session; a pass distils it (mgd run), `mgd mark %s` records it as read without one\n", ref)
 			}
 			return nil
 		},
@@ -330,6 +345,11 @@ old history behind, e.g. mgd mark --pending --until 30d.`,
 				if len(args) > 0 {
 					return errors.New("--pending takes no references")
 				}
+				lock, err := distill.Acquire(a.store.Home, lockWait)
+				if err != nil {
+					return err
+				}
+				defer lock.Release()
 				ps, l, err := sel.pending(a)
 				if err != nil {
 					return err
@@ -350,6 +370,11 @@ old history behind, e.g. mgd mark --pending --until 30d.`,
 			if err != nil {
 				return err
 			}
+			lock, err := distill.Acquire(a.store.Home, lockWait)
+			if err != nil {
+				return err
+			}
+			defer lock.Release()
 			l, err := distill.LoadLedger(a.store.Home)
 			if err != nil {
 				return err
@@ -384,8 +409,8 @@ func addCmd(a *app) *cobra.Command {
 	var global bool
 	cmd := &cobra.Command{
 		Use:   "add --name NAME --type TYPE --description TEXT --evidence REF#N... [--body TEXT | < body]",
-		Short: "Propose a memory; it waits in the review queue",
-		Long: `Propose a memory distilled from past turns. The body comes from --body or standard input.
+		Short: "Write a memory by hand; it is live at once",
+		Long: `Write a memory yourself. The body comes from --body or standard input.
 
   --type user       who the user is: role, expertise, lasting preferences
   --type feedback   how the user wants the work done: a correction or a confirmed approach, with
@@ -395,8 +420,8 @@ func addCmd(a *app) *cobra.Command {
 
 Every memory names the turns it comes from (--evidence agent:id#turn, repeatable): mgd checks that
 they exist, and a reader can open them with mg show. The memory belongs to the project of its
-first evidence turn unless --project DIR or --global says otherwise. Proposing the same name for
-the same project again replaces the queued memory.`,
+first evidence turn unless --project DIR or --global says otherwise. The same name in the same
+project replaces the memory.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if body == "" {
@@ -411,46 +436,31 @@ the same project again replaces the queued memory.`,
 			if err != nil {
 				return err
 			}
-			// The evidence must be real turns: a memory nobody can trace is not kept.
-			var refs []string
-			for _, e := range m.Evidence {
-				r, err := grep.ParseRef(e)
-				if err != nil {
-					return err
-				}
-				if r.From == 0 {
-					return fmt.Errorf("evidence %q: name the turn (agent:id#turn)", e)
-				}
-				s, err := grep.Resolve(files, r)
-				if err != nil {
-					return fmt.Errorf("evidence %q: %w", e, err)
-				}
-				turns := grep.SplitTurns(s.Lines(0))
-				if r.From > len(turns) || r.To > len(turns) {
-					return fmt.Errorf("evidence %q: the session has %s", e, plural(len(turns), "turn"))
-				}
-				if !global && m.Project == "" {
-					m.Project = s.Cwd
-				}
-				ref := fmt.Sprintf("%s#%d", grep.Info(s, len(turns)).Ref(), r.From)
-				if r.To > r.From {
-					ref += fmt.Sprintf("-%d", r.To)
-				}
-				refs = append(refs, ref)
+			refs, cwd, err := distill.ResolveEvidence(files, m.Evidence)
+			if err != nil {
+				return err
 			}
 			m.Evidence = refs
-			if global {
+			switch {
+			case global:
 				m.Project = ""
+			case m.Project == "":
+				m.Project = cwd
 			}
-			m.Created = a.now().UTC().Format(time.RFC3339)
+			m.Created, m.Origin = a.now().UTC().Format(time.RFC3339), "manual"
 			if err := m.Validate(); err != nil {
 				return err
 			}
-			if _, err := a.store.Enqueue(m); err != nil {
+			lock, err := distill.Acquire(a.store.Home, lockWait)
+			if err != nil {
 				return err
 			}
-			a.printf("%s  queued  [%s]  %s\n", m.ID, m.Type, scope(m.Project))
-			a.printf("-- waiting for review: mgd review\n")
+			defer lock.Release()
+			if err := a.store.Put(m); err != nil {
+				return err
+			}
+			a.printf("%s  added  [%s]  %s\n", m.ID, m.Type, scope(m.Project))
+			a.printf("-- live: mg -r memory finds it, mgd recall hands it to new sessions\n")
 			return nil
 		},
 	}
@@ -472,8 +482,19 @@ func scope(project string) string {
 	return util.ShortPath(project)
 }
 
+// state says how far a memory is trusted.
+func state(m distill.Memory, now time.Time) string {
+	switch {
+	case m.Unreviewed() && m.Expired(now):
+		return "  expired " + shortTime(m.Expires)
+	case m.Unreviewed():
+		return "  unreviewed, expires " + shortTime(m.Expires)
+	}
+	return ""
+}
+
 func printMemory(a *app, m distill.Memory, full bool) {
-	a.printf("%s  [%s]  %s  %s\n", m.ID, m.Type, scope(m.Project), shortTime(m.Created))
+	a.printf("%s  [%s]  %s  %s%s\n", m.ID, m.Type, scope(m.Project), shortTime(m.Created), state(m, a.now()))
 	a.printf("  %s\n", m.Description)
 	if !full {
 		return
@@ -484,60 +505,82 @@ func printMemory(a *app, m distill.Memory, full bool) {
 	a.printf("  evidence: %s\n\n", strings.Join(m.Evidence, " "))
 }
 
+// lockWait is how long a command waits for another writer.
+const lockWait = 5 * time.Second
+
+// memories returns the named memories of the store, or those keep selects when none is named.
+func (a *app) memories(ids []string, keep func(distill.Memory) bool) ([]distill.Memory, error) {
+	if len(ids) > 0 {
+		return distill.Pick(a.store.MemoryDir(), ids)
+	}
+	all, err := distill.List(a.store.MemoryDir())
+	if err != nil {
+		return nil, err
+	}
+	var out []distill.Memory
+	for _, m := range all {
+		if keep(m) {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func onProbation(m distill.Memory) bool { return m.Unreviewed() }
+
 func reviewCmd(a *app) *cobra.Command {
 	return &cobra.Command{
 		Use:   "review [ID...]",
-		Short: "Show the memories waiting for review, in full",
+		Short: "Show the memories on probation, in full",
+		Long: `Show the memories that rest on what an agent or a tool wrote, not on the user's own words. They
+are live, marked unreviewed, and expire unless accepted. Check a claim with mg show <evidence>.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ms, err := pick(a.store.QueueDir(), args, false)
+			ms, err := a.memories(args, onProbation)
 			if err != nil {
 				return err
 			}
 			if len(ms) == 0 {
-				a.printf("-- the review queue is empty\n")
+				a.printf("-- nothing on probation\n")
 				return exitCode(1)
 			}
 			for _, m := range ms {
 				printMemory(a, m, true)
 			}
-			a.printf("-- %s waiting; check a claim with `mg show <evidence>`; then: mgd accept ID… | --all, mgd reject ID… | --all\n", plural(len(ms), "memory"))
+			a.printf("-- %s on probation; check a claim with `mg show <evidence>`; then: mgd accept ID… | --all, mgd reject ID… | --all\n", plural(len(ms), "memory"))
 			return nil
 		},
 	}
-}
-
-// pick returns the named memories of a directory, or all of them.
-func pick(dir string, ids []string, all bool) ([]distill.Memory, error) {
-	if len(ids) == 0 || all {
-		return distill.List(dir)
-	}
-	return distill.Pick(dir, ids)
 }
 
 func acceptCmd(a *app) *cobra.Command {
 	var all bool
 	cmd := &cobra.Command{
 		Use:   "accept ID... | --all",
-		Short: "Move queued memories into the store mg searches",
+		Short: "Keep memories for good: they no longer expire",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 0 && !all {
-				return errors.New("name the memories to accept, or --all")
+			if (len(args) == 0) != all {
+				return errors.New("name the memories to accept, or --all for every one on probation")
 			}
-			ms, err := pick(a.store.QueueDir(), args, all)
+			lock, err := distill.Acquire(a.store.Home, lockWait)
+			if err != nil {
+				return err
+			}
+			defer lock.Release()
+			ms, err := a.memories(args, onProbation)
 			if err != nil {
 				return err
 			}
 			for _, m := range ms {
-				if err := a.store.Accept(m.ID); err != nil {
+				if err := a.store.Accept(m); err != nil {
 					return err
 				}
 				a.printf("%s  accepted\n", m.ID)
 			}
-			a.printf("-- %s accepted; search them with: mg -r memory TERM\n", plural(len(ms), "memory"))
+			a.printf("-- %s accepted\n", plural(len(ms), "memory"))
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&all, "all", false, "every queued memory")
+	cmd.Flags().BoolVar(&all, "all", false, "every memory on probation")
 	return cmd
 }
 
@@ -545,25 +588,30 @@ func rejectCmd(a *app) *cobra.Command {
 	var all bool
 	cmd := &cobra.Command{
 		Use:   "reject ID... | --all",
-		Short: "Drop queued memories",
+		Short: "Delete memories on probation",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 0 && !all {
-				return errors.New("name the memories to reject, or --all")
+			if (len(args) == 0) != all {
+				return errors.New("name the memories to reject, or --all for every one on probation")
 			}
-			return remove(a, a.store.QueueDir(), args, all, "rejected")
+			return a.remove(args, onProbation, "rejected")
 		},
 	}
-	cmd.Flags().BoolVar(&all, "all", false, "every queued memory")
+	cmd.Flags().BoolVar(&all, "all", false, "every memory on probation")
 	return cmd
 }
 
-func remove(a *app, dir string, ids []string, all bool, verb string) error {
-	ms, err := pick(dir, ids, all)
+func (a *app) remove(ids []string, keep func(distill.Memory) bool, verb string) error {
+	lock, err := distill.Acquire(a.store.Home, lockWait)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	ms, err := a.memories(ids, keep)
 	if err != nil {
 		return err
 	}
 	for _, m := range ms {
-		if err := distill.Remove(dir, m.ID); err != nil {
+		if err := distill.Remove(a.store.MemoryDir(), m.ID); err != nil {
 			return err
 		}
 		a.printf("%s  %s\n", m.ID, verb)
@@ -576,24 +624,26 @@ func listCmd(a *app) *cobra.Command {
 	var full bool
 	cmd := &cobra.Command{
 		Use:   "list",
-		Short: "The accepted memories",
+		Short: "The memories",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ms, err := distill.List(a.store.MemoryDir())
 			if err != nil {
 				return err
 			}
-			queued, _ := distill.List(a.store.QueueDir())
 			sort.SliceStable(ms, func(i, j int) bool { return ms[i].Project < ms[j].Project })
-			n := 0
+			n, probation := 0, 0
 			for _, m := range ms {
 				if project != "" && m.Project != "" && !strings.Contains(strings.ToLower(m.Project), strings.ToLower(project)) {
 					continue
 				}
 				printMemory(a, m, full)
 				n++
+				if m.Unreviewed() {
+					probation++
+				}
 			}
-			a.printf("-- %s in %s; %d waiting for review\n", plural(n, "memory"), a.store.MemoryDir(), len(queued))
+			a.printf("-- %s in %s; %d on probation (mgd review)\n", plural(n, "memory"), a.store.MemoryDir(), probation)
 			if n == 0 {
 				return exitCode(1)
 			}
@@ -608,10 +658,75 @@ func listCmd(a *app) *cobra.Command {
 func rmCmd(a *app) *cobra.Command {
 	return &cobra.Command{
 		Use:   "rm ID...",
-		Short: "Delete accepted memories",
+		Short: "Delete memories",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return remove(a, a.store.MemoryDir(), args, false, "removed")
+			return a.remove(args, nil, "removed")
 		},
 	}
+}
+
+func runCmd(a *app) *cobra.Command {
+	var sel selection
+	var backfill string
+	var maxCalls int
+	cmd := &cobra.Command{
+		Use:   "run",
+		Short: "One pass: distil the sessions that are over and have unread turns",
+		Long: `Run one pass in the foreground and say what it did. Sessions without a sign that something was
+learned (a correction, a failure that was recovered from, a path the user abandoned) are marked read
+without a call to the distiller.
+
+The first pass of a mem-grep home does not go through the history: what is already there is marked
+read, unless --backfill says how far back to reach (--backfill 7d).`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			set, err := distill.LoadSettings(a.store.Home)
+			if err != nil {
+				return err
+			}
+			if !cmd.Flags().Changed("idle") {
+				sel.idle = time.Duration(set.Distill.Idle)
+			}
+			opt := distill.PassOptions{MaxCalls: maxCalls, Distill: a.distiller(set), Logf: func(format string, args ...any) {
+				a.printf(format+"\n", args...)
+			}}
+			if opt.Options, err = sel.options(a); err != nil {
+				return err
+			}
+			if backfill != "" {
+				since, err := grep.ParseTimeBound(backfill, opt.Now)
+				if err != nil {
+					return err
+				}
+				opt.Backfill = opt.Now.Sub(since)
+			}
+			files, err := a.files()
+			if err != nil {
+				return err
+			}
+			lock, err := distill.Acquire(a.store.Home, 0)
+			if err != nil {
+				return err
+			}
+			defer lock.Release()
+			opt.Tick = lock.Refresh
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
+			defer stop()
+			rep, err := distill.Pass(ctx, files, a.store, set, opt)
+			a.printf("-- %s: %d without a signal, %s, %s written, %d dropped, %d failed\n", plural(rep.Sessions, "session"), rep.Quiet,
+				plural(rep.Calls, "distiller call"), plural(rep.Added, "memory"), rep.Dropped, rep.Failed)
+			if err != nil {
+				return err
+			}
+			if rep.Sessions == 0 && rep.Skipped == 0 {
+				return exitCode(1)
+			}
+			return nil
+		},
+	}
+	sel.flags(cmd)
+	cmd.Flags().StringVar(&backfill, "backfill", "", "on the first pass, also distil sessions active since WHEN (7d, 2026-11-01) instead of marking them read")
+	cmd.Flags().IntVar(&maxCalls, "max-calls", 0, "stop after N distiller calls (0 = no limit)")
+	return cmd
 }

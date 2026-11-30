@@ -10,13 +10,18 @@ package sources
 //	project: /home/dev/shop        # the working directory it applies to; empty for every project
 //	evidence: [omp:01a181a6-b02b#2, zcode:78b4656a-f8dd#4]
 //	created: 2026-11-24T09:00:00Z
+//	origin: auto                   # auto (distilled by an mgd pass) | manual (mgd add)
+//	expires: 2026-12-24T09:00:00Z  # only on what no user line backs, until mgd accept
+//	reviewed: true                 # set by mgd accept
+//	repo: github.com/dev/shop      # the project's git remote, when it has one
 //	---
 //	body
 //
 // <id> is eight hex digits and the name, so the 13 characters of a reference tell memories apart.
 // A memory is rendered as one turn of `memory` lines, like ZCode's (memory.go), with an
-// `[evidence: …]` line naming the turns it was distilled from. Memories still waiting for review
-// ($MG_HOME/queue) are not read.
+// `[evidence: …]` line naming the turns it was distilled from, and an `[unreviewed, expires …]`
+// line while it is on probation. mg shows expired memories too: it searches what was written;
+// leaving them out of new sessions is mgd recall's job.
 
 import (
 	"os"
@@ -61,6 +66,8 @@ func memFile(path string, mtimeMs float64) ir.SourceFile {
 // MemoryFile is a parsed memory of the store or the review queue.
 type MemoryFile struct {
 	Name, Description, Type, Project, Created string
+	Origin, Expires, Repo                     string
+	Reviewed                                  bool
 	Evidence                                  []string
 	Body                                      string
 }
@@ -68,7 +75,8 @@ type MemoryFile struct {
 // ParseMemoryFile reads a memory in the store's format.
 func ParseMemoryFile(content string) MemoryFile {
 	meta, body := memoryFrontMatter(content)
-	m := MemoryFile{Name: meta["name"], Description: meta["description"], Type: meta["type"], Project: meta["project"], Created: meta["created"], Body: strings.TrimSpace(body)}
+	m := MemoryFile{Name: meta["name"], Description: meta["description"], Type: meta["type"], Project: meta["project"], Created: meta["created"],
+		Origin: meta["origin"], Expires: meta["expires"], Repo: meta["repo"], Reviewed: meta["reviewed"] == "true", Body: strings.TrimSpace(body)}
 	for _, e := range strings.FieldsFunc(strings.Trim(meta["evidence"], "[]"), func(r rune) bool { return r == ',' || r == ' ' }) {
 		m.Evidence = append(m.Evidence, strings.Trim(e, `"'`))
 	}
@@ -88,8 +96,12 @@ func (Mem) ReadRaw(f ir.SourceFile) ([]byte, error) {
 	} else if st, err := os.Stat(f.Path); err == nil {
 		mtime = float64(st.ModTime().UnixNano()) / 1e6
 	}
+	probation := ""
+	if m.Expires != "" && !m.Reviewed {
+		probation = m.Expires
+	}
 	return memoryStream(memoryRecord{ID: f.Inner, File: filepath.Base(f.Path), Cwd: m.Project, MtimeMs: mtime, Name: m.Name,
-		Description: m.Description, Type: m.Type, Evidence: strings.Join(m.Evidence, " "), Body: m.Body}), nil
+		Description: m.Description, Type: m.Type, Evidence: strings.Join(m.Evidence, " "), Probation: probation, Body: m.Body}), nil
 }
 
 func (a Mem) Open(f ir.SourceFile) (*ir.Session, error) {

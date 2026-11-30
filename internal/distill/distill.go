@@ -1,13 +1,14 @@
-// Package distill is the state behind mgd: which turns of which sessions have been read for
-// memories (the ledger), and the memories themselves (a review queue and the store mg searches).
+// Package distill is what mgd does: it finds the sessions nobody has read for memories yet (the
+// ledger), has a distiller read their telling turns (pass.go), checks what it hands back and
+// keeps the memories in the store mg searches.
 //
-// It holds no model. Distilling — reading the unprocessed turns and deciding what is worth
-// keeping — is done by an agent that calls mgd (skill/mem-distill); this package only finds the
-// work, validates what the agent hands back and keeps the files.
+// It holds no model. Judging what is worth keeping is done by a headless agent mgd starts (a pi
+// of its own, see Distiller); everything a program can decide is decided here: which turns to
+// show, whether the evidence exists and who wrote it, what may go live and for how long.
 //
-//	$MG_HOME/ledger.json     session key -> turns already processed
-//	$MG_HOME/queue/<id>.md   memories waiting for review
-//	$MG_HOME/memories/<id>.md  accepted memories (read by mg's `mem` adapter)
+//	$MG_HOME/ledger.json       session key -> turns already processed
+//	$MG_HOME/memories/<id>.md  the memories (read by mg's `mem` adapter and by mgd recall)
+//	$MG_HOME/lock              held by whoever is writing (lock.go)
 package distill
 
 import (
@@ -43,11 +44,18 @@ type Mark struct {
 	// skipped without being opened.
 	MtimeMs float64 `json:"mtime_ms"`
 	At      string  `json:"at"`
+	// Fails counts the distiller's failures on the unread turns; after MaxFails the session is
+	// marked read with Error, so that one bad session is not retried for ever.
+	Fails int    `json:"fails,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
 // Ledger maps session keys to marks.
 type Ledger struct {
-	path     string
+	path string
+	// Started is when the first pass ran: what was already there then is history, not work
+	// (Pass marks it read unless a backfill asks for it).
+	Started  string          `json:"started,omitempty"`
 	Sessions map[string]Mark `json:"sessions"`
 }
 
@@ -102,7 +110,7 @@ const (
 	SignalAborted    = "aborted"    // the user interrupted the agent
 )
 
-var correctionRe = regexp.MustCompile(`(?i)不要|别再|别用|不对|不是这|错了|应该|以后|一律|必须|记住|always|never|don'?t|do not|instead|wrong|prefer|remember|from now on|stop `)
+var correctionRe = regexp.MustCompile(`(?i)不要|别(再|用|把|去|动|改|删|加|\s)|不对|不是这|错了|应该|以后|一律|必须|记住|always|never|don'?t|do not|instead|wrong|prefer|remember|from now on|stop `)
 
 // TurnSignals returns the signals of one turn, in a fixed order.
 func TurnSignals(t grep.Turn) []string {
@@ -285,7 +293,7 @@ func (l *Ledger) MarkDone(p Pending, n int, now time.Time) {
 }
 
 // ---------------------------------------------------------------------------
-// Memories: the review queue and the store
+// Memories and the store
 // ---------------------------------------------------------------------------
 
 // Memory is one distilled memory.
@@ -297,7 +305,27 @@ type Memory struct {
 	Project     string
 	Evidence    []string
 	Created     string
-	Body        string
+	// Origin is "auto" for what a pass distilled and "manual" for mgd add.
+	Origin string
+	// Expires is when the memory stops being recalled (RFC 3339); empty means never. A pass sets
+	// it on what no user line backs; mgd accept clears it.
+	Expires string
+	// Reviewed is set by mgd accept: a person has read it.
+	Reviewed bool
+	// Repo is the git remote of the project, so that the same repository in another directory
+	// still gets the memory.
+	Repo string
+	Body string
+}
+
+// Unreviewed reports whether the memory is on probation: derived from what an agent or a tool
+// wrote, live until it expires unless someone accepts it.
+func (m Memory) Unreviewed() bool { return m.Expires != "" && !m.Reviewed }
+
+// Expired reports whether the memory is past its expiry.
+func (m Memory) Expired(now time.Time) bool {
+	t, ok := util.ParseTime(m.Expires)
+	return ok && !now.Before(t)
 }
 
 // Types are the kinds of memory, as in Claude Code and ZCode.
@@ -312,7 +340,7 @@ func MemoryID(project, name string) string {
 	return hex.EncodeToString(sum[:])[:8] + "-" + name
 }
 
-// Validate checks a memory an agent proposed and normalises it: text is redacted, the id is set.
+// Validate checks a proposed memory and normalises it: text is redacted, the id is set.
 // The evidence must already have been resolved by the caller.
 func (m *Memory) Validate() error {
 	m.Name = strings.TrimSpace(m.Name)
@@ -347,21 +375,43 @@ func (m Memory) Format() string {
 		return `"` + strings.NewReplacer(`"`, `'`, `\`, `/`).Replace(s) + `"`
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "---\nname: %s\ndescription: %s\ntype: %s\nproject: %s\nevidence: [%s]\ncreated: %s\n---\n\n%s\n",
-		m.Name, quote(m.Description), m.Type, `"`+m.Project+`"`, strings.Join(m.Evidence, ", "), m.Created, m.Body)
+	fmt.Fprintf(&b, "---\nname: %s\ndescription: %s\ntype: %s\nproject: %s\nevidence: [%s]\ncreated: %s\n",
+		m.Name, quote(m.Description), m.Type, `"`+m.Project+`"`, strings.Join(m.Evidence, ", "), m.Created)
+	for _, kv := range [][2]string{{"origin", m.Origin}, {"expires", m.Expires}, {"repo", m.Repo}} {
+		if kv[1] != "" {
+			fmt.Fprintf(&b, "%s: %s\n", kv[0], kv[1])
+		}
+	}
+	if m.Reviewed {
+		b.WriteString("reviewed: true\n")
+	}
+	fmt.Fprintf(&b, "---\n\n%s\n", m.Body)
 	return b.String()
 }
 
 // Store is a mem-grep home.
 type Store struct{ Home string }
 
-func (s Store) QueueDir() string  { return filepath.Join(s.Home, "queue") }
 func (s Store) MemoryDir() string { return filepath.Join(s.Home, "memories") }
 
-// Enqueue writes a validated memory into the review queue and returns its path.
-func (s Store) Enqueue(m Memory) (string, error) {
-	path := filepath.Join(s.QueueDir(), m.ID+".md")
-	return path, writeAtomic(path, []byte(m.Format()))
+// Put writes a validated memory into the store, replacing one of the same id.
+func (s Store) Put(m Memory) error {
+	return writeAtomic(filepath.Join(s.MemoryDir(), m.ID+".md"), []byte(m.Format()))
+}
+
+// Get reads one memory by its full id.
+func (s Store) Get(id string) (Memory, bool) {
+	data, err := os.ReadFile(filepath.Join(s.MemoryDir(), id+".md"))
+	if err != nil {
+		return Memory{}, false
+	}
+	return parseMemory(id, string(data)), true
+}
+
+func parseMemory(id, content string) Memory {
+	f := sources.ParseMemoryFile(content)
+	return Memory{ID: id, Name: f.Name, Description: f.Description, Type: f.Type, Project: f.Project, Evidence: f.Evidence,
+		Created: f.Created, Origin: f.Origin, Expires: f.Expires, Reviewed: f.Reviewed, Repo: f.Repo, Body: f.Body}
 }
 
 // List reads the memories of a directory, oldest first.
@@ -382,9 +432,7 @@ func List(dir string) ([]Memory, error) {
 		if err != nil {
 			continue
 		}
-		f := sources.ParseMemoryFile(string(data))
-		out = append(out, Memory{ID: strings.TrimSuffix(e.Name(), ".md"), Name: f.Name, Description: f.Description, Type: f.Type,
-			Project: f.Project, Evidence: f.Evidence, Created: f.Created, Body: f.Body})
+		out = append(out, parseMemory(strings.TrimSuffix(e.Name(), ".md"), string(data)))
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Created < out[j].Created })
 	return out, nil
@@ -417,13 +465,66 @@ func Pick(dir string, prefixes []string) ([]Memory, error) {
 	return out, nil
 }
 
-// Accept moves a queued memory into the store, replacing an older memory of the same id.
-func (s Store) Accept(id string) error {
-	if err := os.MkdirAll(s.MemoryDir(), 0o755); err != nil {
-		return err
-	}
-	return os.Rename(filepath.Join(s.QueueDir(), id+".md"), filepath.Join(s.MemoryDir(), id+".md"))
+// Accept records that a person has read a memory and wants it kept: it no longer expires.
+func (s Store) Accept(m Memory) error {
+	m.Reviewed, m.Expires = true, ""
+	return s.Put(m)
 }
 
 // Remove deletes a memory from a directory.
 func Remove(dir, id string) error { return os.Remove(filepath.Join(dir, id+".md")) }
+
+// ResolveEvidence checks that references name existing turns and returns them in their canonical
+// form (agent:id#turn or #from-to) with the working directory of the first: a memory nobody can
+// trace is not kept.
+func ResolveEvidence(files []ir.SourceFile, refs []string) (canonical []string, cwd string, err error) {
+	for _, e := range refs {
+		r, err := grep.ParseRef(e)
+		if err != nil {
+			return nil, "", err
+		}
+		if r.From == 0 {
+			return nil, "", fmt.Errorf("evidence %q: name the turn (agent:id#turn)", e)
+		}
+		s, err := grep.Resolve(files, r)
+		if err != nil {
+			return nil, "", fmt.Errorf("evidence %q: %w", e, err)
+		}
+		turns := grep.SplitTurns(s.Lines(0))
+		if r.From > len(turns) || r.To > len(turns) {
+			return nil, "", fmt.Errorf("evidence %q: the session has %d turns", e, len(turns))
+		}
+		if len(canonical) == 0 {
+			cwd = s.Cwd
+		}
+		ref := fmt.Sprintf("%s#%d", grep.Info(s, len(turns)).Ref(), r.From)
+		if r.To > r.From {
+			ref += fmt.Sprintf("-%d", r.To)
+		}
+		canonical = append(canonical, ref)
+	}
+	return canonical, cwd, nil
+}
+
+// transientRes are the marks of a fact that will not hold next month: such a memory misleads
+// later sessions, so a pass drops it. (An address with a port, a scratch path, a long hexadecimal
+// id, "yesterday".)
+var transientRes = map[string]*regexp.Regexp{
+	"an address with a port":  regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}\b`),
+	"a temporary path":        regexp.MustCompile(`(?:^|[\s"'=(])/(?:tmp|var/tmp)/`),
+	"a long hexadecimal id":   regexp.MustCompile(`\b[0-9a-fA-F]{20,}\b`),
+	"a relative date or time": regexp.MustCompile(`(?i)\byesterday\b|\btomorrow\b|昨天|明天|刚才|刚刚`),
+}
+
+// Transient names what in a memory's text is tied to one moment, or returns "".
+func Transient(m Memory) string {
+	text := m.Description + "\n" + m.Body
+	var found []string
+	for what, re := range transientRes {
+		if re.MatchString(text) {
+			found = append(found, what)
+		}
+	}
+	sort.Strings(found)
+	return strings.Join(found, ", ")
+}
