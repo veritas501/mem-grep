@@ -31,7 +31,9 @@ import (
 //   - the evidence of a memory must be lines the distiller was shown;
 //   - a `user` or `feedback` memory needs a line the user wrote; only such a memory may be global;
 //   - a memory no user line backs is live on probation: it expires after the TTL unless accepted;
-//   - a memory tied to one moment (Transient) is dropped.
+//   - a memory tied to one moment (Transient) is dropped;
+//   - with an embedding model, a memory that says what another one says is merged into it, and
+//     what the user said in two projects becomes global (embed.go).
 
 //go:embed prompt.md
 var systemPrompt string
@@ -52,6 +54,8 @@ type PassOptions struct {
 	// MaxCalls bounds the distiller calls of this pass; 0 means no bound.
 	MaxCalls int
 	Distill  Distiller
+	// Embed finds memories that say the same under another name; nil leaves that out.
+	Embed Embedder
 	// Logf reports what the pass did, one event a call (no trailing newline).
 	Logf func(format string, args ...any)
 	// Tick is called between distiller calls (the daemon refreshes its lock there).
@@ -64,6 +68,8 @@ type Report struct {
 	Quiet    int // of them, marked read without a call: no signal
 	Calls    int
 	Added    int // memories written (new or replaced)
+	Merged   int // of them, merged into a memory that said the same
+	Promoted int // of them, made global: the user said it in two projects
 	Dropped  int // candidates that failed a check
 	Failed   int // sessions the distiller failed on
 	Skipped  int // history marked read by the first pass
@@ -353,23 +359,47 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 					logf("%s  dropped %q: %v", p.Info.Ref(), c.Name, err)
 					continue
 				}
+				note, replaced := "", ""
+				if opt.Embed != nil {
+					vec := vectors{dir: filepath.Join(store.Home, "vectors"), model: set.Embed.Model, embed: opt.Embed}
+					all, _ := List(store.MemoryDir())
+					t, found, err := vec.findTwin(ctx, m, all, set.Embed.DupThreshold, now)
+					switch {
+					case err != nil:
+						logf("%s  embedding failed, %q is kept without looking for duplicates: %v", p.Info.Ref(), c.Name, err)
+					case found && t.promote:
+						// the same habit in a second project: one global memory instead of two
+						m.Name, m.Project = t.old.Name, ""
+						m.ID = MemoryID("", m.Name)
+						m.Evidence = append(m.Evidence, t.old.Evidence...)
+						replaced, note = t.old.ID, fmt.Sprintf(", made global: says the same as %s (%.2f)", t.old.ID, t.score)
+						rep.Promoted++
+					case found:
+						m.Name, m.Project, m.ID = t.old.Name, t.old.Project, t.old.ID
+						note = fmt.Sprintf(", merged: says the same as %s (%.2f)", t.old.ID, t.score)
+						rep.Merged++
+					}
+				}
 				if old, ok := store.Get(m.ID); ok {
 					var keep bool
 					if m, keep = merge(old, m); !keep {
 						rep.Dropped++
-						logf("%s  dropped %q: a trusted memory of that name exists", p.Info.Ref(), c.Name)
+						logf("%s  dropped %q: the trusted memory %s already says it", p.Info.Ref(), c.Name, old.ID)
 						continue
 					}
 				}
 				if err := store.Put(m); err != nil {
 					return rep, err
 				}
+				if replaced != "" && replaced != m.ID {
+					_ = Remove(store.MemoryDir(), replaced)
+				}
 				rep.Added++
 				tier := "live"
 				if m.Unreviewed() {
 					tier = "live until " + m.Expires[:10] + ", unreviewed"
 				}
-				logf("%s  + %s  [%s]  %s  (%s)", p.Info.Ref(), m.ID, m.Type, scopeOf(m), tier)
+				logf("%s  + %s  [%s]  %s  (%s%s)", p.Info.Ref(), m.ID, m.Type, scopeOf(m), tier, note)
 			}
 			l.MarkDone(p, e.last, now)
 			if err := l.Save(); err != nil {

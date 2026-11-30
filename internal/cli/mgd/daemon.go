@@ -63,7 +63,7 @@ func (a *app) daemonPass(ctx context.Context, log logger) {
 	}
 	defer lock.Release()
 	opt := distill.PassOptions{Options: distill.Options{Idle: time.Duration(set.Distill.Idle), Now: now}, Distill: a.distiller(set),
-		Logf: log.printf, Tick: lock.Refresh}
+		Embed: distill.HTTPEmbedder(set.Embed), Logf: log.printf, Tick: lock.Refresh}
 	if set.Distill.MaxCallsPerHour > 0 {
 		opt.MaxCalls = budget
 	}

@@ -471,8 +471,11 @@ func (s Store) Accept(m Memory) error {
 	return s.Put(m)
 }
 
-// Remove deletes a memory from a directory.
-func Remove(dir, id string) error { return os.Remove(filepath.Join(dir, id+".md")) }
+// Remove deletes a memory from a store's directory, and its cached embedding.
+func Remove(dir, id string) error {
+	_ = os.Remove(filepath.Join(filepath.Dir(dir), "vectors", id+".f32"))
+	return os.Remove(filepath.Join(dir, id+".md"))
+}
 
 // ResolveEvidence checks that references name existing turns and returns them in their canonical
 // form (agent:id#turn or #from-to) with the working directory of the first: a memory nobody can

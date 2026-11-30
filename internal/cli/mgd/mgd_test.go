@@ -2,9 +2,12 @@ package mgd
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -341,6 +344,119 @@ func TestDaemonAndStatus(t *testing.T) {
 	}
 	if out, code = run(t, "", "status"); code != 0 || !strings.Contains(out, fmt.Sprintf("running (pid %d)", os.Getpid())) {
 		t.Fatalf("status: exit %d\n%s", code, out)
+	}
+}
+
+// embedServer stands in for an embeddings endpoint: a text's vector says which of a few subjects
+// it is about, so texts on the same subject are close and others are not.
+func embedServer(t *testing.T, home string) *int {
+	t.Helper()
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if r.Header.Get("Authorization") != "Bearer test-key" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Model != "embed-1" {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		calls++
+		type item struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		var data []item
+		for i, text := range req.Input {
+			vec := []float32{0.05, 0, 0, 0, 0}
+			for k, subject := range []string{"mock", "5433", "Chinese", "abandoned"} {
+				if strings.Contains(text, subject) {
+					vec[k+1] = 1
+				}
+			}
+			data = append(data, item{Index: i, Embedding: vec})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	t.Cleanup(srv.Close)
+	cfg, _ := os.ReadFile(filepath.Join(home, "config.toml"))
+	t.Setenv("MGD_TEST_KEY", "test-key")
+	extra := "\n[embed]\nurl = \"" + srv.URL + "/v1/embeddings\"\nmodel = \"embed-1\"\napi_key_env = \"MGD_TEST_KEY\"\n"
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), append(cfg, []byte(extra)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &calls
+}
+
+// With an embedding model, a memory that says what another says is merged into it, whatever its
+// name; what the user said in two projects becomes one global memory.
+func TestDuplicatesAndPromotion(t *testing.T) {
+	seed := func(project string) string {
+		out, code := run(t, "Never mock the database in tests.\n\n**Why:** the user said so.\n", "add", "--name", "db-no-mock", "--type", "feedback",
+			"--description", "do not mock the database in tests", "--evidence", ref+"#2", "--project", project)
+		if code != 0 {
+			t.Fatalf("add: exit %d\n%s", code, out)
+		}
+		return strings.Fields(out)[0]
+	}
+
+	// the same project: one memory, under the name it already had, with the newer text
+	_, home := world(t)
+	distiller(t, home, answer)
+	calls := embedServer(t, home)
+	old := seed("/home/dev/projects/shop-api")
+	out, code := run(t, "", "run", "--backfill", "2020-01-01")
+	if code != 0 || !strings.Contains(out, "+ "+old+"  [feedback]  /home/dev/projects/shop-api  (live, merged: says the same as "+old+" (") ||
+		!strings.Contains(out, "4 memories written") {
+		t.Fatalf("run: exit %d\n%s", code, out)
+	}
+	files, _ := filepath.Glob(filepath.Join(home, "memories", "*.md"))
+	if len(files) != 4 {
+		t.Fatalf("the duplicate was kept beside the old memory: %v", files)
+	}
+	merged, _ := os.ReadFile(filepath.Join(home, "memories", old+".md"))
+	if !strings.Contains(string(merged), "docker compose up test-db first") || !strings.Contains(string(merged), "name: db-no-mock") {
+		t.Fatalf("%s", merged)
+	}
+	// vectors are cached: a second look embeds nothing that is unchanged
+	vecs, _ := filepath.Glob(filepath.Join(home, "vectors", "*.f32"))
+	if len(vecs) == 0 || *calls == 0 {
+		t.Fatalf("%v, %d calls", vecs, *calls)
+	}
+	if out, code = run(t, "", "rm", old[:8]); code != 0 {
+		t.Fatalf("rm: exit %d\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(home, "vectors", old+".f32")); err == nil {
+		t.Fatal("rm left the vector behind")
+	}
+
+	// another project: the user said the same there, so it holds everywhere
+	_, home = world(t)
+	distiller(t, home, answer)
+	embedServer(t, home)
+	old = seed("/home/dev/projects/billing")
+	out, code = run(t, "", "run", "--backfill", "2020-01-01")
+	if code != 0 || !strings.Contains(out, "-db-no-mock  [feedback]  every project  (live, made global: says the same as "+old+" (") {
+		t.Fatalf("run: exit %d\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(home, "memories", old+".md")); err == nil {
+		t.Fatal("the project's memory was kept beside the global one")
+	}
+	// a fact of one project that resembles a fact of another stays where it is
+	if !strings.Contains(out, "-test-db-port  [reference]  /home/dev/projects/shop-api  (live until ") {
+		t.Fatalf("%s", out)
+	}
+
+	// an endpoint that cannot be reached costs no memory
+	_, home = world(t)
+	distiller(t, home, answer)
+	cfg, _ := os.ReadFile(filepath.Join(home, "config.toml"))
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), append(cfg, []byte("\n[embed]\nurl = \"http://127.0.0.1:1/v1/embeddings\"\nmodel = \"embed-1\"\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seed("/home/dev/projects/shop-api")
+	if out, code = run(t, "", "run", "--backfill", "2020-01-01"); code != 0 || !strings.Contains(out, "embedding failed") || !strings.Contains(out, "4 memories written") {
+		t.Fatalf("run: exit %d\n%s", code, out)
 	}
 }
 
