@@ -19,7 +19,7 @@ import (
 //  1. Touch (no model): the distiller gave the memory anchors, strings copied from its text
 //     ("5433", ".env.test"). A later session of the same project touches the memory when at
 //     least two of them occur in lines that can prove something: a tool result that did not
-//     fail, the user's own line, the user's shell.
+//     fail, a tool call whose results did not fail, the user's own line, the user's shell.
 //  2. Verdict (the distiller): confirms, contradicts or unrelated, with the line and the words
 //     in it that show it.
 //  3. Check (no model): the words must be in that line. Then a confirmation doubles the lease
@@ -51,15 +51,39 @@ type check struct {
 	order []string
 }
 
-// proves reports whether a line can show that a fact holds: not what the agent says or asks for.
-func proves(l ir.Line) bool {
-	switch l.Role {
-	case ir.RoleUser, ir.RoleShell:
-		return true
-	case ir.RoleResult:
-		return (l.Success == nil || *l.Success) && !strings.HasPrefix(strings.TrimSpace(l.Text), "✗")
+// succeeded reports whether a tool result is not a failure.
+func succeeded(l ir.Line) bool {
+	return (l.Success == nil || *l.Success) && !strings.HasPrefix(strings.TrimSpace(l.Text), "✗")
+}
+
+// proving marks the lines of a turn that can show that a fact holds: the user's own line, the
+// user's shell, a tool result that did not fail, and a tool call whose results did not fail (a
+// command that worked shows the command is right). A run of calls followed by their results is
+// judged as one: with parallel calls there is no telling which result belongs to which call.
+// What the agent says proves nothing.
+func proving(lines []ir.Line) []bool {
+	out := make([]bool, len(lines))
+	for i := 0; i < len(lines); {
+		switch lines[i].Role {
+		case ir.RoleUser, ir.RoleShell:
+			out[i] = true
+			i++
+		case ir.RoleTool, ir.RoleResult:
+			start, results, ok := i, 0, true
+			for ; i < len(lines) && lines[i].Role == ir.RoleTool; i++ {
+			}
+			for ; i < len(lines) && lines[i].Role == ir.RoleResult; i++ {
+				results++
+				ok = ok && succeeded(lines[i])
+			}
+			for k := start; k < i; k++ {
+				out[k] = results > 0 && (ok || (lines[k].Role == ir.RoleResult && succeeded(lines[k])))
+			}
+		default:
+			i++
+		}
 	}
-	return false
+	return out
 }
 
 // sessionOf is the session part of a turn reference ("omp:01a180aa-27cc#3" → "omp:01a180aa-27cc").
@@ -93,8 +117,9 @@ func touched(p Pending, known []Memory, now time.Time) []check {
 		var hits []hit
 		found := map[string]bool{}
 		for _, t := range p.Turns[p.Done:] {
+			can := proving(t.Lines)
 			for k, line := range t.Lines {
-				if !proves(line) {
+				if !can[k] {
 					continue
 				}
 				n := 0

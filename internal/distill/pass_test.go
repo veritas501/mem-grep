@@ -128,3 +128,26 @@ func TestAnchorsAndLease(t *testing.T) {
 		}
 	}
 }
+
+// Only lines that can prove something count when a memory is checked.
+func TestProving(t *testing.T) {
+	yes, no := true, false
+	call := func(text string) ir.Line { return ir.Line{Role: ir.RoleTool, Text: "  → " + text} }
+	result := func(ok *bool, text string) ir.Line { return ir.Line{Role: ir.RoleResult, Success: ok, Text: text} }
+	lines := []ir.Line{
+		user("run the tests"),                                            // 0: the user
+		agent("the port is 5433"),                                        // 1: the agent says so
+		call("bash(pnpm test)"), result(&no, "  ✗ bash failed: refused"), // 2, 3: a failure proves nothing
+		call("bash(make up)"), call("bash(pnpm test)"), result(&yes, "  ✓ bash: up"), result(nil, "  ✓ bash: 42 passed"), // 4-7: all worked
+		call("read(a)"), call("read(b)"), result(nil, "  ✓ read: a"), result(nil, "  ✗ read failed: no b"), // 8-11: one of two failed
+		call("bash(sleep 100)"),                               // 12: no result yet
+		{Role: ir.RoleShell, Text: "USER SHELL $ git status"}, // 13: the user's shell
+	}
+	want := []bool{true, false, false, false, true, true, true, true, false, false, true, false, false, true}
+	got := proving(lines)
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("line %d (%s): %v, want %v", i, lines[i].Text, got[i], want[i])
+		}
+	}
+}

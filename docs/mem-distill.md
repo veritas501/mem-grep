@@ -45,20 +45,21 @@ A distiller that fails is tried again on the next pass; after three failures the
 
 A memory that rests on what an agent or a tool wrote is never promoted by repetition: text planted in a file would repeat itself into trust. It holds a lease instead, which later sessions extend or end.
 
-1. **Touch**, without a model. The distiller gives such a memory two to five anchors, strings copied from its text (`"5433"`, `".env.test"`); mgd keeps only those that really are in the text. A later session of the same project touches the memory when at least two anchors occur in lines that can prove something: a tool result that did not fail, the user's own line, the user's shell. What the agent says proves nothing, because that is where these memories come from.
+1. **Touch**, without a model. The distiller gives such a memory two to five anchors, strings copied from its text (`"5433"`, `".env.test"`); mgd keeps only those that really are in the text. A later session of the same project touches the memory when at least two anchors occur in lines that can prove something: a tool result that did not fail, a tool call whose results did not fail, the user's own line, the user's shell. What the agent says proves nothing, because that is where these memories come from.
 2. **Verdict**, by the distiller: `confirms`, `contradicts` or `unrelated`, with the line and the words in it that show it (`internal/distill/verify.md`). One call covers all the memories a session touches.
 3. **Check**, without a model. The quoted words must be in the named line, or the verdict is ignored.
 
 | Verdict | Effect |
 |---|---|
-| Confirmed by a tool result or the user's shell | The lease becomes 2×, then 4×, at most 6× the TTL (60, 120, 180 days), counted once a day. The memory stays `unreviewed` |
+| Confirmed by a tool call or result, or the user's shell | The lease becomes 2×, then 4×, at most 6× the TTL (60, 120, 180 days), counted once a day. The memory stays `unreviewed` |
 | Confirmed by the user's own line | The memory is no longer on probation |
 | Contradicted | The memory is out of recall at once; the file is kept and marked `disputed by <turn>` |
 
 ```console
 $ mgd run
-omp:01a180aa-27cc  f5cdcc35-test-db-port is confirmed by "-p 5433": live until 2027-01-28
-omp:01a180aa-27cc  3c0d91e2-deploy-host is contradicted by "deploy@build-02": out of recall
+omp:01a180aa-27cc  3c0d91e2-order-test-command is confirmed by "pnpm test --filter order": live until 2027-01-28
+omp:01a180aa-27cc  7be4a1f0-order-suite-size is contradicted by "42 passed, 42 total": out of recall
+-- 1 session: 0 without a signal, 2 distiller calls, 0 memories written, 0 dropped, 0 failed; 1 confirmed, 1 disputed
 ```
 
 `distill.verify` is `"log"` by default: the verdicts are made and reported with `would:` in front, and no memory changes. Read the log for a while, then set it to `"on"`; `"off"` skips the step. A paraphrase of a fact has no anchors in common with it and goes unnoticed; such a memory just runs out and is distilled again when it comes up.
