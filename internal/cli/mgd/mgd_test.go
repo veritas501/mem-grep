@@ -217,6 +217,27 @@ func TestPass(t *testing.T) {
 	}
 }
 
+// A fact about the machine may reach every project, but only on the user's word.
+func TestMachineScope(t *testing.T) {
+	_, home := world(t)
+	distiller(t, home, `[
+ {"name":"compose-for-databases","type":"reference","scope":"global","description":"databases for tests are started with docker compose on this machine",
+  "body":"On this machine test databases run under docker compose.","evidence":["2.1"],"anchors":["docker compose"]},
+ {"name":"tests-take-seconds","type":"project","scope":"global","description":"a run of the order tests takes about eight seconds",
+  "body":"The order tests finish in about eight seconds.","evidence":["3.4"]}
+]`)
+	out, code := run(t, "", "run", "--backfill", "2020-01-01")
+	if code != 0 || !strings.Contains(out, "-compose-for-databases  [reference]  every project  (live)") ||
+		!strings.Contains(out, "-tests-take-seconds  [project]  /home/dev/projects/shop-api  (live until ") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	// what the user backs needs no anchors: it is not on probation
+	files, _ := filepath.Glob(filepath.Join(home, "memories", "*-compose-for-databases.md"))
+	if text, _ := os.ReadFile(files[0]); strings.Contains(string(text), "anchors") || strings.Contains(string(text), "repo:") {
+		t.Fatalf("%s", text)
+	}
+}
+
 // The first pass of a home leaves the history alone.
 func TestFirstPassSkipsHistory(t *testing.T) {
 	_, home := world(t)
@@ -313,7 +334,7 @@ func TestDaemonAndStatus(t *testing.T) {
 		t.Fatalf("a pass with nothing to do is not logged:\n%s", log)
 	}
 	out, code = run(t, "", "status")
-	if code != 0 || !strings.Contains(out, "daemon     not running") || !strings.Contains(out, "calls      1 in the last hour (limit 20)") ||
+	if code != 0 || !strings.Contains(out, "daemon     not running") || !strings.Contains(out, "calls      1 in the last hour (limit 60)") ||
 		!strings.Contains(out, "pending    0 sessions, 0 unread turns") || !strings.Contains(out, "memories   4: 2 on probation (2 expire within a week), 0 expired") {
 		t.Fatalf("status after: exit %d\n%s", code, out)
 	}

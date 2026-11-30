@@ -91,7 +91,7 @@ func daemonCmd(a *app) *cobra.Command {
 		Use:   "daemon",
 		Short: "Stay in the background and run a pass every few minutes",
 		Long: `Run passes for as long as the process lives: every distill.interval (default 5m) it looks for
-sessions that are over and distils them, within distill.max_calls_per_hour distiller calls. It
+sessions that are over and distils them, within distill.max_calls_per_hour (60) distiller calls. It
 writes what it does to $MG_HOME/mgd.log; mgd status shows where it stands. One daemon per home.
 
 mgd service install sets it up as a systemd user service.`,

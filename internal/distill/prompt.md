@@ -10,8 +10,8 @@ A memory is one fact that will still be true and useful in a month, in a differe
 |---|---|---|
 | `feedback` | How the user wants the work done: a correction ("don't …", "不要…"), a standing rule ("always …"), an approach the user chose after a dispute. | `project`, or `global` when the user clearly means every project |
 | `user` | Who the user is: role, expertise, language, lasting preferences. | usually `global` |
-| `project` | A decision, constraint or dead end of this project that the code and git history do not show, confirmed by a later turn. | `project` |
-| `reference` | Where a lasting thing is: the command that builds or deploys, a dashboard, a named host. | `project` |
+| `project` | A decision, constraint or dead end that the code and git history do not show, confirmed by a later turn. | `project`; `global` when it is about this machine and not about one project |
+| `reference` | Where a lasting thing is: the command that builds or deploys, a dashboard, a named host. | `project`; `global` when it is about this machine and not about one project |
 
 `feedback` and `user` memories must cite a `USER:` line as evidence. What an agent said or a tool printed is never the user's preference.
 
@@ -24,7 +24,7 @@ Leave out:
 - guesses, and approaches that were tried but never confirmed to work;
 - anything the list of existing memories already says. To refine one of them, use its exact name.
 
-When unsure between `project` and `global`, choose `project`.
+A fact is about this machine when it would hold in any directory: the operating system, the shell, installed tools, the network, how to reach a host. The project directory may be a scratch directory; that does not make a fact about the machine a project's fact. A `global` memory needs a `USER:` line as evidence, whatever its type. When unsure between `project` and `global`, choose `project`.
 
 # The excerpt
 

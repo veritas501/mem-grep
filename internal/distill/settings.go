@@ -18,7 +18,7 @@ import (
 //	# command = ["my-distiller"]     # instead of pi: reads the prompt on stdin, prints the answer
 //	idle = "10m"                     # a session is over when nothing was written for this long
 //	interval = "5m"                  # how often the daemon looks
-//	max_calls_per_hour = 20
+//	max_calls_per_hour = 60
 //	ttl = "720h"                     # how long a memory no user line backs stays live unreviewed
 //	verify = "log"                   # check later sessions against such memories: off, log, on
 //
@@ -97,7 +97,7 @@ func SettingsPath(home string) string { return filepath.Join(home, "config.toml"
 // LoadSettings reads the settings of a mem-grep home; a missing file means the defaults. An
 // unknown key is an error: a misspelt setting must not be ignored silently.
 func LoadSettings(home string) (Settings, error) {
-	s := Settings{Distill: DistillSettings{Idle: Duration(10 * time.Minute), Interval: Duration(5 * time.Minute), MaxCallsPerHour: 20,
+	s := Settings{Distill: DistillSettings{Idle: Duration(10 * time.Minute), Interval: Duration(5 * time.Minute), MaxCallsPerHour: 60,
 		TTL: Duration(30 * 24 * time.Hour), MaxChars: 30000, Verify: VerifyLog}, Embed: Endpoint{DupThreshold: 0.75}}
 	path := SettingsPath(home)
 	meta, err := toml.DecodeFile(path, &s)

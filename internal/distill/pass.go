@@ -29,7 +29,8 @@ import (
 // What a program can decide is decided here, not left to the distiller's prompt:
 //   - a session without a signal (TurnSignals) costs no model call;
 //   - the evidence of a memory must be lines the distiller was shown;
-//   - a `user` or `feedback` memory needs a line the user wrote; only such a memory may be global;
+//   - a `user` or `feedback` memory needs a line the user wrote; only a memory a user line
+//     backs may be global;
 //   - a memory no user line backs is live on probation: it expires after the TTL unless accepted;
 //   - a memory tied to one moment (Transient) is dropped;
 //   - a later session that touches a memory on probation is asked whether it confirms or
@@ -258,8 +259,9 @@ func build(p Pending, e excerpt, c candidate, now time.Time, ttl time.Duration) 
 	}
 	m := Memory{Name: c.Name, Type: c.Type, Description: c.Description, Body: c.Body, Project: p.Info.Cwd,
 		Created: now.UTC().Format(time.RFC3339), Origin: "auto"}
-	// Only what the user said, about themselves or their way of working, may reach every project.
-	if strings.EqualFold(c.Scope, "global") && userBacked && (c.Type == "user" || c.Type == "feedback") {
+	// Only what the user said may reach every project: their habits, or a fact about the machine
+	// they confirmed. What an agent or a tool said stays in the project it was seen in.
+	if strings.EqualFold(c.Scope, "global") && userBacked {
 		m.Project = ""
 	}
 	if !userBacked {

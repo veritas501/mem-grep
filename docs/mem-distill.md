@@ -32,7 +32,8 @@ omp:01a180aa-27cc  dropped "tests-pass": a feedback memory must cite a line the 
 3. **The distiller** reads the excerpt (every line has an id, `[turn.line]`) and the names of the memories the project already has, and answers with a JSON array of candidates. Its instructions are `internal/distill/prompt.md`. Secrets are redacted before the excerpt leaves mgd.
 4. **Checks**, done by mgd, not left to the prompt:
    - the evidence of a candidate must be lines of the excerpt it was shown;
-   - a `user` or `feedback` memory must cite a line the user wrote, and only such a memory may apply to every project;
+   - a `user` or `feedback` memory must cite a line the user wrote;
+   - only a memory a user line backs may apply to every project: the user's habits, or a fact about the machine (the system, installed tools, the network) the user confirmed;
    - a memory tied to one moment is dropped: an address with a port, a path under `/tmp`, a long hexadecimal id, "yesterday";
    - name, type, lengths, as for `mgd add`.
 5. **Tiers.** A memory backed by a user line is live. Any other memory is live on probation: it is marked `unreviewed`, expires after `distill.ttl` (30 days) and is then no longer recalled. `mgd accept` keeps it for good. A memory on probation never replaces one that is trusted.
@@ -80,7 +81,7 @@ model = "provider/model-id"       # the model the distiller's pi runs
 # command = ["my-distiller"]      # instead of pi
 idle = "10m"                      # a session is over when nothing was written for this long
 interval = "5m"                   # how often the daemon looks
-max_calls_per_hour = 20           # the daemon's budget of distiller calls
+max_calls_per_hour = 60           # the daemon's budget of distiller calls
 ttl = "720h"                      # how long a memory stays on probation
 verify = "log"                    # check later sessions against memories on probation: off, log, on
 max_chars = 30000                 # how much one call shows the distiller
@@ -111,7 +112,7 @@ mgd status
 $ mgd status
 daemon     not running (mgd daemon, or mgd service install)
 last pass  2026-11-29 22:38: 1 session, 1 distiller call, 2 memories written, 1 dropped, 0 failed
-calls      1 in the last hour (limit 20)
+calls      1 in the last hour (limit 60)
 pending    0 sessions, 0 unread turns
 memories   2: 1 on probation (0 expire within a week), 0 expired
 -- settings: ~/.local/share/mem-grep/config.toml; log: ~/.local/share/mem-grep/mgd.log
@@ -208,7 +209,7 @@ mem:f5cdcc35-test#1  2026-11-29 22:38  /home/dev/projects/shop-api  (turn 1/1)
 
 Distilling turns history into text that later sessions read, so an instruction planted in a file or a web page an agent once read could become permanent. What stands against that:
 
-- Only a line the user wrote can back a `user` or `feedback` memory or a global one, and mgd checks the line's role itself. A user message that pastes foreign text still counts as the user's.
+- Only a line the user wrote can back a `user` or `feedback` memory or a global one of any type, and mgd checks the line's role itself. A user message that pastes foreign text still counts as the user's.
 - Everything else is on probation: marked `unreviewed` wherever it is shown, gone from recall after 30 days unless accepted. Repetition extends its lease and never ends its probation, and only a tool result, the user's shell or the user can extend it.
 - The distiller has no tools: whatever the history says, it can only answer.
 - Every memory names its evidence, and `mg show <evidence>` shows where it came from.
