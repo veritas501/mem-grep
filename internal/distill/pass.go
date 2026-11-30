@@ -400,7 +400,7 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 				rep.Added++
 				tier := "live"
 				if m.Unreviewed() {
-					tier = "live until " + m.Expires[:10] + ", unreviewed"
+					tier = "live until " + localDay(m.Expires) + ", unreviewed"
 				}
 				logf("%s  + %s  [%s]  %s  (%s%s)", p.Info.Ref(), m.ID, m.Type, scopeOf(m), tier, note)
 			}
@@ -411,6 +411,14 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 		}
 	}
 	return rep, nil
+}
+
+// localDay is the day of a timestamp where the reader is.
+func localDay(ts string) string {
+	if t, ok := util.ParseTime(ts); ok {
+		return t.Local().Format("2006-01-02")
+	}
+	return ts
 }
 
 func scopeOf(m Memory) string {

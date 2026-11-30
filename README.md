@@ -90,18 +90,18 @@ Flags, output format, JSON lines, exit codes and recipes: [docs/mem-grep.md](doc
 
 ## Distilling memories (`mgd`)
 
-`mgd` is the second binary: the bookkeeping for turning past sessions into memories that later sessions can find. It has no model either — an agent reads the unread turns through it and proposes what is worth keeping ([`skill/mem-distill/SKILL.md`](skill/mem-distill/SKILL.md)); proposals wait in a review queue, and accepted ones are searched by `mg` like any other memory.
+`mgd` is the second binary. In the background it turns sessions that are over into memories: a headless agent reads the turns where something was probably learned, mgd checks what it proposes, and the memories reach later sessions through `mg -r memory` and `mgd recall`. What the user said goes live; what an agent or a tool said is live on probation and expires unless accepted.
 
 ```bash
-mgd pending --since 7d          # sessions with turns nobody has read for memories yet
-mgd read omp:01a181a6-b02b      # those turns
-mgd add --name prefer-pnpm --type feedback --description '…' --evidence omp:01a181a6-b02b#2 < body.md
-mgd mark omp:01a181a6-b02b      # done with that session
-mgd review                      # what was proposed; then: mgd accept ID… / mgd reject ID…
-mg -r memory pnpm               # accepted memories are found by mg
+mgd daemon                      # a pass every few minutes (mgd service install: as a systemd user service)
+mgd run --backfill 7d           # one pass now, reaching back a week
+mgd status                      # the daemon, the last pass, what is waiting
+mgd recall                      # the memories of this project and of every project, for a new session
+mgd review                      # memories on probation; then: mgd accept ID… / mgd reject ID…
+mg -r memory pnpm               # memories are found by mg like any other session
 ```
 
-Details: [docs/mem-distill.md](docs/mem-distill.md).
+Unlike `mg`, mgd has state, settings (`$MG_HOME/config.toml`) and uses models: the distiller it starts, and optionally an embedding and a rerank endpoint. Setup and details: [docs/mem-distill.md](docs/mem-distill.md).
 
 ## Configuration
 
@@ -118,7 +118,7 @@ mg has no configuration file: everything is a flag or an environment variable, a
 | `MG_DSH_DIRS` | `~/.dsh/sessions` | DeepSeek Harness (`DSH_HOME` replaces `~/.dsh`) |
 | `MG_ZCODE_DIRS` | `~/.zcode/cli` | ZCode's CLI storage: sessions in `db/db.sqlite`, memories in `memories/projects` (`ZCODE_STORAGE_DIR` replaces `~/.zcode`; `$ZCODE_DATA_BASE_DIR/.zcode/cli` is read too when set) |
 | `MG_ANTIGRAVITY_DIRS` | `~/.gemini/antigravity-cli`, `~/.gemini/antigravity` | Antigravity's CLI (agy) and IDE; transcripts under `brain/`, titles and working directories from `conversation_summaries.db` |
-| `MG_HOME` | `~/.local/share/mem-grep` | Where mgd keeps its ledger, review queue and memory store (`XDG_DATA_HOME` is honoured); mg reads `memories/` there |
+| `MG_HOME` | `~/.local/share/mem-grep` | Where mgd keeps its settings, ledger and memory store (`XDG_DATA_HOME` is honoured); mg reads `memories/` there |
 | `MG_MEM_DIRS` | `$MG_HOME/memories` | The distilled memories mg searches (`-a mem`) |
 | `MG_SUBAGENTS` | `1` | `0` leaves subagent sessions out |
 | `MG_ADVISOR` | `0` | `1` includes omp advisor runs |
@@ -135,7 +135,7 @@ An invalid `MG_SUBAGENTS` / `MG_ADVISOR` value is an error, not a silent default
 ## Documentation
 
 - [docs/mem-grep.md](docs/mem-grep.md) — query syntax, output and JSON format, recipes, performance
-- [docs/mem-distill.md](docs/mem-distill.md) — mgd: the distillation loop, memory format, review, safety
+- [docs/mem-distill.md](docs/mem-distill.md) — mgd: passes, the daemon, settings, recall, memory format, safety
 - [docs/architecture.md](docs/architecture.md) — data flow, IR and adapters, transcript notation, design decisions
 - [docs/session-formats.md](docs/session-formats.md) — each agent's session format: verified facts and where they come from
 - [docs/development.md](docs/development.md) — build, test, version injection, releases, Docker / CI, fixtures

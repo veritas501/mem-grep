@@ -63,7 +63,7 @@ func memFile(path string, mtimeMs float64) ir.SourceFile {
 	return ir.SourceFile{Kind: ir.Mem, Path: path, Key: path, Inner: strings.TrimSuffix(filepath.Base(path), ".md"), MtimeMs: mtimeMs}
 }
 
-// MemoryFile is a parsed memory of the store or the review queue.
+// MemoryFile is a parsed memory of the store.
 type MemoryFile struct {
 	Name, Description, Type, Project, Created string
 	Origin, Expires, Repo                     string

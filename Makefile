@@ -5,7 +5,7 @@
 # git metadata report "dev"; a plain `go run` / `go build` reports dev / none / unknown.
 
 # mg: mem-grep, rg-style search over agent sessions with no index, model or network.
-# mgd: the state for distilling memories out of sessions (ledger, review queue, memory store).
+# mgd: distils memories out of sessions (passes, a daemon, the memory store, recall).
 BINARIES := mg mgd
 MODULE   := github.com/veritas501/mem-grep
 BIN_DIR  := bin
