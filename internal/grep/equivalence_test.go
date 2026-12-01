@@ -415,15 +415,6 @@ func TestSearchEqualsReferenceOnZCode(t *testing.T) {
 	}
 }
 
-func mustSearch(t *testing.T, files []ir.SourceFile, term string) []Hit {
-	t.Helper()
-	hits, _, err := Search(files, Query{Patterns: []string{term}})
-	if err != nil || len(hits) == 0 {
-		t.Fatalf("%q: %d hits, %v", term, len(hits), err)
-	}
-	return hits
-}
-
 // Antigravity: transcripts read as JSONL. The notes the renderer writes (branch, assistant error,
 // command output, messages between agents, subagent task) and the PascalCase argument names must
 // not let the prefilter skip a file that matches.
@@ -463,6 +454,56 @@ func TestSearchEqualsReferenceOnAntigravity(t *testing.T) {
 			t.Fatalf("%q must not match: %+v %v", q, got, err)
 		}
 	}
+}
+
+// mem-grep's own memory store: the evidence line is notation around record content.
+func TestSearchEqualsReferenceOnMemStore(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "memories")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := "---\nname: prefer-pnpm\ndescription: \"use pnpm, never npm\"\ntype: feedback\nproject: \"/home/dev/shop\"\nevidence: [omp:01a180aa-27cc#1]\ncreated: 2026-11-20T08:00:00Z\n---\n\nUse pnpm for every script.\n"
+	if err := os.WriteFile(filepath.Join(dir, "3fa91c2e-prefer-pnpm.md"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// a memory on probation carries an `[unreviewed, expires …]` line
+	probation := "---\nname: test-db-port\ndescription: \"test-db listens on 5433\"\ntype: reference\nproject: \"/home/dev/shop\"\nevidence: [omp:01a180aa-27cc#3]\ncreated: 2026-11-21T08:00:00Z\norigin: auto\nexpires: 2026-12-21T08:00:00Z\n---\n\nThe test database listens on 5433.\n"
+	if err := os.WriteFile(filepath.Join(dir, "7c1d00aa-test-db-port.md"), []byte(probation), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// a memory a later turn contradicted carries a `[disputed by …]` line instead
+	disputed := strings.Replace(strings.Replace(probation, "test-db-port", "old-port", 1), "\n---\n\n", "\nanchors: [\"5433\",\"test-db\"]\nconfirmed: [omp:0a0a0a0a-1111#2@2026-11-22]\ndisputed: omp:0b0b0b0b-2222#9\n---\n\n", 1)
+	if err := os.WriteFile(filepath.Join(dir, "8d2e11bb-old-port.md"), []byte(disputed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	files, err := sources.FilesUnder(dir)
+	if err != nil || len(files) != 3 {
+		t.Fatalf("%+v %v", files, err)
+	}
+	if hits := mustSearch(t, files, "unreviewed"); len(hits) != 1 || hits[0].Ref() != "mem:7c1d00aa-test#1" {
+		t.Fatalf("%+v", hits)
+	}
+	extra := []Query{
+		{Patterns: []string{"unreviewed"}}, {Patterns: []string{"expires"}}, {Patterns: []string{"2026-12-21"}}, {Patterns: []string{"[unreviewed, expires 2026"}},
+		{Patterns: []string{"origin|auto"}}, {Patterns: []string{"5433"}}, {Patterns: []string{"disputed"}}, {Patterns: []string{"0b0b0b0b-2222#9"}},
+		{Patterns: []string{"[disputed by omp"}}, {Patterns: []string{"anchors|confirmed|0a0a0a0a"}},
+		{Patterns: []string{"pnpm"}}, {Patterns: []string{"evidence"}}, {Patterns: []string{"[evidence:"}}, {Patterns: []string{"01a180aa-27cc"}},
+		{Patterns: []string{"feedback"}}, {Patterns: []string{"prefer-pnpm.md"}}, {Patterns: []string{"script"}, Roles: []ir.Role{ir.RoleMemory}, Project: "shop"},
+		{Patterns: []string{"created|project|name"}}, {Patterns: []string{"MEMORY"}},
+	}
+	checkEquivalence(t, files, append(equivalenceQueries(), extra...))
+	if hits := mustSearch(t, files, "script"); hits[0].Ref() != "mem:3fa91c2e-pref#1" || hits[0].Session.Cwd != "/home/dev/shop" {
+		t.Fatalf("%s %+v", hits[0].Ref(), hits[0].Session)
+	}
+}
+
+func mustSearch(t *testing.T, files []ir.SourceFile, term string) []Hit {
+	t.Helper()
+	hits, _, err := Search(files, Query{Patterns: []string{term}})
+	if err != nil || len(hits) == 0 {
+		t.Fatalf("%q: %d hits, %v", term, len(hits), err)
+	}
+	return hits
 }
 
 // Sessions the agents themselves wrote (Gemini CLI, Qwen Code, opencode, ZCode, omp): the optimised search

@@ -4,7 +4,7 @@
 [![Nightly](https://github.com/veritas501/mem-grep/actions/workflows/nightly.yml/badge.svg)](https://github.com/veritas501/mem-grep/releases/tag/nightly)
 [![Go](https://img.shields.io/github/go-mod/go-version/veritas501/mem-grep)](go.mod)
 
-`mg` is `rg` for past coding-agent sessions. It reads the session logs your agents already keep on this machine and prints the **turns** (a user message and everything the agent did in response) that match, newest first. An agent uses it to find out how a problem was solved here before, or what the user already said they want; so can you. It needs no index, no model and no network.
+`mg` is `rg` for past coding-agent sessions. It reads the session logs your agents already keep on this machine and prints the **turns** (a user message and everything the agent did in response) that match, newest first. An agent uses it to find out how a problem was solved here before, or what the user already said they want; so can you. Searching needs no index, no model and no network.
 
 ```console
 $ mg test-db
@@ -106,9 +106,25 @@ omp:01a180aa-27cc#1  2026-10-27 20:59  /home/dev/projects/shop-api  (turn 1/5)
 
 The exit status is 0 when something matched, 1 when nothing did, 2 on an error, and 3 when nothing was found but `--timeout` stopped the search before older sessions were read, so the miss proves nothing. Every flag, the output and JSON formats, and recipes: [docs/mem-grep.md](docs/mem-grep.md).
 
+## Distilling memories (`mg mem`)
+
+mg can also turn sessions that are over into memories: a headless agent reads the turns where something was probably learned, mg checks what it proposes, and the memories reach later sessions through `mg -r memory` and `mg mem recall`. What the user said goes live at once; what an agent or a tool said is on probation and expires unless a later session confirms it or you accept it.
+
+This is off until `~/.local/share/mem-grep/config.toml` exists. From then on a daemon does the work, and nothing has to be installed for it: every run of `mg` looks whether the daemon is running and starts it in the background when it is not.
+
+```bash
+mg mem status                   # the daemon, the last pass, what is waiting
+mg mem recall                   # the memories of this project and of every project, for a new session
+mg mem review                   # memories on probation; then: mg mem accept ID… / mg mem reject ID…
+mg mem run --backfill 7d        # one pass now, in the foreground, reaching back a week
+mg --daemon                     # the daemon in the foreground (what mg starts by itself)
+```
+
+Searching stays offline and stateless. Distilling has state, settings (`$MG_HOME/config.toml`) and uses models: the distiller it starts, and optionally a decision model (a classifier that tells whether a later session confirms a memory, and whether two memories say the same). Setup and details: [docs/mem-distill.md](docs/mem-distill.md).
+
 ## Configuration
 
-mg has no configuration file and works with no settings. `--path FILE_OR_DIR` (repeatable) searches only those files. To read an agent's sessions from somewhere else, set its variable; it takes several directories separated like `PATH` and replaces that agent's defaults.
+Searching has no configuration file and works with no settings (distilling has one: [docs/mem-distill.md](docs/mem-distill.md)). `--path FILE_OR_DIR` (repeatable) searches only those files. To read an agent's sessions from somewhere else, set its variable; it takes several directories separated like `PATH` and replaces that agent's defaults.
 
 | Variable | Default |
 |---|---|
@@ -121,6 +137,9 @@ mg has no configuration file and works with no settings. `--path FILE_OR_DIR` (r
 | `MG_DSH_DIRS` | `~/.dsh/sessions` (`DSH_HOME` replaces `~/.dsh`) |
 | `MG_ZCODE_DIRS` | `~/.zcode/cli` (`ZCODE_STORAGE_DIR` replaces `~/.zcode`; `$ZCODE_DATA_BASE_DIR/.zcode/cli` is read too when set) |
 | `MG_ANTIGRAVITY_DIRS` | `~/.gemini/antigravity-cli`, `~/.gemini/antigravity` |
+| `MG_HOME` | `~/.local/share/mem-grep` (`XDG_DATA_HOME` is honoured): where distilling keeps its settings, ledger and memories |
+| `MG_MEM_DIRS` | `$MG_HOME/memories`: the distilled memories a search reads (`-a mem`) |
+| `MG_NO_DAEMON` | unset; set to anything and mg does not start the daemon |
 | `MG_SUBAGENTS` | `1`; `0` leaves subagent sessions out |
 | `MG_ADVISOR` | `0`; `1` includes omp advisor runs |
 
@@ -135,6 +154,7 @@ An invalid `MG_SUBAGENTS` or `MG_ADVISOR` value is an error.
 ## Documentation
 
 - [docs/mem-grep.md](docs/mem-grep.md): query syntax, output and JSON format, recipes, performance
+- [docs/mem-distill.md](docs/mem-distill.md): `mg mem`, the daemon, settings, recall, memory format, safety
 - [docs/architecture.md](docs/architecture.md): data flow, adapters, transcript notation, design decisions
 - [docs/session-formats.md](docs/session-formats.md): each agent's session format and how to add an agent
 - [docs/development.md](docs/development.md): build, test, releases, fixtures

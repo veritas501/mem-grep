@@ -5,6 +5,7 @@
 # git metadata report "dev"; a plain `go run` / `go build` reports dev / none / unknown.
 
 # mg: mem-grep, rg-style search over agent sessions with no index, model or network.
+#     "mg mem" and "mg --daemon" distil memories out of those sessions (docs/mem-distill.md).
 BINARIES := mg
 MODULE   := github.com/veritas501/mem-grep
 BIN_DIR  := bin
