@@ -670,7 +670,8 @@ learned (a correction, a failure that was recovered from, a path the user abando
 without a call to the distiller.
 
 The first pass of a mem-grep home does not go through the history: what is already there is marked
-read, unless --backfill says how far back to reach (--backfill 7d).`,
+read, unless --backfill says how far back to reach (--backfill 7d). On a later pass --backfill
+takes those marks back, so the history can be distilled after all (--backfill 10y: all of it).`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			set, err := distill.LoadSettings(a.store.Home)
@@ -731,7 +732,7 @@ read, unless --backfill says how far back to reach (--backfill 7d).`,
 		},
 	}
 	sel.flags(cmd)
-	cmd.Flags().StringVar(&backfill, "backfill", "", "on the first pass, also distil sessions active since WHEN (7d, 2026-11-01) instead of marking them read")
+	cmd.Flags().StringVar(&backfill, "backfill", "", "also distil the history: sessions active since WHEN (7d, 2026-11-01, 10y) that the first pass marks, or marked, read without reading")
 	cmd.Flags().IntVar(&maxCalls, "max-calls", 0, "stop after N distiller calls (0 = no limit)")
 	return cmd
 }

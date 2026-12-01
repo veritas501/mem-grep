@@ -19,7 +19,7 @@ omp:01a180aa-27cc  dropped "tests-pass": a feedback memory must cite a line the 
 -- 1 session: 0 without a signal, 1 distiller call, 2 memories written, 1 dropped, 0 failed
 ```
 
-1. **Which sessions.** A session is pending while it has more turns than the ledger says were read, and is over when nothing was written to it for `distill.idle` (10 minutes). Subagent sessions and memory files are left out. The first pass of a home marks the existing history read instead of distilling it; `--backfill 7d` reaches back.
+1. **Which sessions.** A session is pending while it has more turns than the ledger says were read, and is over when nothing was written to it for `distill.idle` (10 minutes). Subagent sessions and memory files are left out. The first pass of a home marks the existing history read instead of distilling it; `--backfill 7d` reaches back. On a later pass `--backfill` takes those marks back for the sessions written since then (`--backfill 10y`: the whole history), and leaves alone what was distilled or marked by hand.
 2. **Which turns.** Only turns with a signal are shown to the distiller, with one neighbour on each side. A session without a signal is marked read without a model call.
 
    | Signal | Means |

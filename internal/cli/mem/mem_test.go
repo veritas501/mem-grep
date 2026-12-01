@@ -239,7 +239,10 @@ func TestMachineScope(t *testing.T) {
 
 // The first pass of a home leaves the history alone.
 func TestFirstPassSkipsHistory(t *testing.T) {
-	_, home := world(t)
+	sessions, home := world(t)
+	// the session files were last written a month ago
+	month := time.Now().Add(-30 * 24 * time.Hour)
+	_ = filepath.Walk(sessions, func(path string, _ os.FileInfo, _ error) error { return os.Chtimes(path, month, month) })
 	prompt := distiller(t, home, answer)
 	out, code := run(t, "", "run")
 	if code != 0 || !strings.Contains(out, "first pass: 1 earlier sessions marked read") || !strings.Contains(out, "0 distiller calls") {
@@ -250,6 +253,18 @@ func TestFirstPassSkipsHistory(t *testing.T) {
 	}
 	if out, code = run(t, "", "list"); code != 1 {
 		t.Fatalf("list: exit %d\n%s", code, out)
+	}
+	// the history can be distilled after all: a later pass with --backfill takes the marks back
+	if out, code = run(t, "", "run", "--backfill", "7d"); code != 1 || strings.Contains(out, "unread again") || !strings.Contains(out, "0 distiller calls") {
+		t.Fatalf("a backfill that does not reach the session: exit %d\n%s", code, out)
+	}
+	if out, code = run(t, "", "run", "--backfill", "2020-01-01"); code != 0 || !strings.Contains(out, "backfill: 1 sessions the first pass had marked read are unread again") ||
+		!strings.Contains(out, "1 distiller call, 4 memories written") {
+		t.Fatalf("a later backfill: exit %d\n%s", code, out)
+	}
+	// what was distilled is not read again
+	if out, code = run(t, "", "run", "--backfill", "2020-01-01"); code != 1 || strings.Contains(out, "unread again") || !strings.Contains(out, "0 distiller calls") {
+		t.Fatalf("a second backfill: exit %d\n%s", code, out)
 	}
 }
 

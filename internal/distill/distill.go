@@ -44,6 +44,9 @@ type Mark struct {
 	// skipped without being opened.
 	MtimeMs float64 `json:"mtime_ms"`
 	At      string  `json:"at"`
+	// Skipped: the first pass marked the session read without reading it (history). A later
+	// pass with a backfill takes such marks back.
+	Skipped bool `json:"skipped,omitempty"`
 	// Fails counts the distiller's failures on the unread turns; after MaxFails the session is
 	// marked read with Error, so that one bad session is not retried for ever. FailedAt is when
 	// the last one was counted (pass.go: FailSpacing).

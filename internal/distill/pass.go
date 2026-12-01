@@ -63,7 +63,8 @@ type Distiller func(ctx context.Context, system, user string) (string, error)
 type PassOptions struct {
 	Options
 	// Backfill is how far back the first pass of a home reaches; sessions last active before
-	// that are marked read unread. Later passes ignore it.
+	// that are marked read unread. On a later pass it takes those marks back for the sessions
+	// written since then, so that history can be distilled after all.
 	Backfill time.Duration
 	// MaxCalls bounds the distiller calls of this pass; 0 means no bound.
 	MaxCalls int
@@ -342,6 +343,9 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 		old := FindPending(files, l, Options{Idle: opt.Idle, Now: now, Until: now.Add(-opt.Backfill)})
 		for _, p := range old {
 			l.MarkDone(p, len(p.Turns), now)
+			m := l.Sessions[p.Info.Key]
+			m.Skipped = true
+			l.Sessions[p.Info.Key] = m
 		}
 		rep.Skipped = len(old)
 		l.Started = now.UTC().Format(time.RFC3339)
@@ -349,6 +353,22 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 			return rep, err
 		}
 		logf("first pass: %d earlier sessions marked read without reading them", len(old))
+	} else if opt.Backfill > 0 {
+		// Reaching back after the fact: the marks the first pass made without reading are taken
+		// back. Marks made since (a session that was distilled, one marked by hand) stay.
+		cutoff, n := float64(now.Add(-opt.Backfill).UnixMilli()), 0
+		for key, m := range l.Sessions {
+			if m.Skipped && m.MtimeMs >= cutoff {
+				delete(l.Sessions, key)
+				n++
+			}
+		}
+		if n > 0 {
+			if err := l.Save(); err != nil {
+				return rep, err
+			}
+			logf("backfill: %d sessions the first pass had marked read are unread again", n)
+		}
 	}
 	pending := FindPending(files, l, opt.Options)
 	unreachable := 0 // sessions in a row the distiller gave no answer for
