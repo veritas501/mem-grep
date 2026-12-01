@@ -445,9 +445,11 @@ func TestDaemonAndStatus(t *testing.T) {
 	}
 
 	// one daemon per home
-	if err := os.WriteFile(filepath.Join(home, "daemon.lock"), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600); err != nil {
+	guard, err := distill.AcquireDaemon(home)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer guard.Release()
 	if out, code = run(t, "", "daemon", "--passes", "1"); code != 2 || !strings.Contains(out, "a daemon is already running") {
 		t.Fatalf("second daemon: exit %d\n%s", code, out)
 	}

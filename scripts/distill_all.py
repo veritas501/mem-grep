@@ -126,22 +126,50 @@ def pending(mg: str) -> tuple[int, int] | None:
     return None
 
 
-def stop_daemon(home: Path, console: Console) -> None:
-    """Ask a running daemon to stop and wait until it has given the lock up."""
+def own_pid_namespace() -> str:
+    """The pid namespace of this process as mg records it in a lock ("pid:[…]"), "" off Linux."""
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return ""
+
+
+def stop_daemon(home: Path, console: Console) -> bool:
+    """Ask a running daemon to stop and wait until it has given the lock up.
+
+    A daemon in another pid namespace (started from inside an agent's sandbox or a container)
+    cannot be signalled from here: its process id names something else in this shell. Then
+    nothing is stopped and False is returned.
+    """
     lock = home / "daemon.lock"
     try:
-        pid = int(lock.read_text().strip())
+        lines = lock.read_text().split()
+        pid = int(lines[0])
+    except (OSError, ValueError, IndexError):
+        return True
+    # a lock without a namespace line was written on the machine itself
+    namespace = lines[1] if len(lines) > 1 else "pid:[4026531836]"
+    if namespace != own_pid_namespace() and own_pid_namespace():
+        console.print(
+            f"[yellow]A daemon is running in another pid namespace (pid {pid} there): "
+            "it was started from inside a sandbox or a container.[/]\n"
+            "It cannot be stopped from this shell. It will not disturb this run "
+            "(it finds the lock held and waits), but stop it where it runs if you can."
+        )
+        return False
+    try:
         os.kill(pid, signal.SIGTERM)
-    except (OSError, ValueError):
-        return
+    except OSError:
+        return True
     console.print(f"Stopping the daemon (pid {pid}) for the length of this run…")
     for _ in range(100):
         if not lock.exists():
-            return
+            return True
         time.sleep(0.2)
     console.print(
         "[yellow]The daemon did not stop within 20s; if a pass of it is in progress, mg mem run will say so.[/]"
     )
+    return True
 
 
 class State:

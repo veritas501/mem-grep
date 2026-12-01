@@ -155,7 +155,9 @@ func statusCmd(a *app) *cobra.Command {
 				return err
 			}
 			now := a.now()
-			if pid := distill.DaemonPID(a.store.Home); pid > 0 {
+			if pid := distill.DaemonPID(a.store.Home); pid > 0 && distill.DaemonElsewhere(a.store.Home) {
+				a.printf("daemon     running, in another pid namespace than this shell (a sandbox or a container, or the machine itself seen from one): pid %d there\n", pid)
+			} else if pid > 0 {
 				a.printf("daemon     running (pid %d)\n", pid)
 			} else {
 				a.printf("daemon     not running (the next run of mg starts it; mg --daemon runs it in the foreground)\n")
