@@ -105,7 +105,7 @@ A decision model is a classifier, not a chat model: it reads a state and typed q
 | Does this note hold on the whole machine or in one project? | The scope of what the user said |
 | Does this note matter for this task? | `mgd recall --task` |
 
-The endpoint is `POST /v1/systemone` with `{"state", "questions"}`, the shape of Jev and of the servers of open models such as pplx-decider and Clef; answers are read from `answers.<key>.probabilities` (choice) and `answers.<key>.noul` (yes or no). A request that fails for lack of a connection or with a 5xx status is tried three times. Without `[decide]` mgd does none of the above and still distils; a model that cannot be reached is logged and skipped, and no memory is lost for it.
+The endpoint is `POST /v1/systemone` with `{"state", "questions"}`, the shape of Jev and of the servers of open models such as pplx-decider and Clef; answers are read from `answers.<key>.probabilities` (choice) and `answers.<key>.noul` (yes or no). A request is given up after two minutes; one that fails for lack of a connection, for lack of an answer or with a 5xx status is tried three times. Without `[decide]` mgd does none of the above and still distils; a model that cannot be reached is logged and skipped, and no memory is lost for it.
 
 The default threshold comes from pplx-decider-v1.3 (27B, 4-bit) on a small hand-made set of confirm, contradict and unrelated lines, half of them differing from the memory in one value: its right verdicts scored 0.81 to 0.998 and its one wrong verdict 0.55. On the same set two Clef models put right and wrong answers closer together. That is fifteen cases, not an evaluation: keep `distill.verify = "log"` until the verdicts on your own sessions look right.
 

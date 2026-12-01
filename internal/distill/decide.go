@@ -49,9 +49,11 @@ type Answer struct {
 // Decider answers questions about a state: one answer for each question, by its key.
 type Decider func(ctx context.Context, state any, questions map[string]Question) (map[string]Answer, error)
 
-// The first request after a pause waits for the model to load, and a question with many options
-// is a long input: the limit is generous.
-var httpClient = &http.Client{Timeout: 10 * time.Minute}
+// A request that gets no answer is given up after two minutes and tried again: the longest
+// question mgd asks (forty memories to choose from) took a 27B model about half a minute, about
+// a minute with another model busy on the same machine, and a model that has to load first adds
+// ten seconds. A connection that goes dead must not hold a pass for longer than that.
+var httpClient = &http.Client{Timeout: 2 * time.Minute}
 
 // RetryWait is how long a failed request waits before its second try; the third waits twice as
 // long.
