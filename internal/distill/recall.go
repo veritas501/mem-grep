@@ -112,7 +112,8 @@ type RecallOptions struct {
 	// Task, with Decide, picks the memories by what the session is about to do.
 	Task   string
 	Decide Decider
-	// Threshold is the probability from which a fact counts as mattering for the task.
+	// Threshold is the probability from which a fact counts as mattering for the task: 0.5, the
+	// model's own yes. Leaving a fact out costs little, and nothing is lost: mg still finds it.
 	Threshold float64
 	Limit     int
 	Now       time.Time

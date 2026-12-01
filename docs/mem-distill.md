@@ -33,7 +33,7 @@ omp:01a180aa-27cc  dropped "tests-pass": a feedback memory must cite a line the 
 4. **Checks**, done by mgd, not left to the prompt:
    - the evidence of a candidate must be lines of the excerpt it was shown;
    - a `user` or `feedback` memory must cite a line the user wrote;
-   - only a memory a user line backs may apply to every project: the user's habits, or a fact about the machine (the system, installed tools, the network) the user confirmed. With a decision model, mgd asks it where such a memory holds in the two cases the distiller gets wrong: the distiller called it global (it then stays global unless the model leans the other way), or the session ran outside any git checkout, where the directory is a scratch place and no project (it then becomes global only from `decide.threshold` on);
+   - only a memory a user line backs may apply to every project: the user's habits, or a fact about the machine (the system, installed tools, the network) the user confirmed. With a decision model, mgd asks it where such a memory holds in the two cases the distiller gets wrong: the distiller called it global (it then stays global unless the model leans the other way), or the session ran outside any git checkout, where the directory is a scratch place and no project (it then becomes global only from `decide.scope_threshold` on);
    - a memory tied to one moment is dropped: an address with a port, a path under `/tmp`, a long hexadecimal id, "yesterday";
    - name, type, lengths, as for `mgd add`.
 5. **Tiers.** A memory backed by a user line is live. Any other memory is live on probation: it is marked `unreviewed`, expires after `distill.ttl` (30 days) and is then no longer recalled. `mgd accept` keeps it for good. A memory on probation never replaces one that is trusted.
@@ -91,7 +91,9 @@ max_chars = 30000                 # how much one call shows the distiller
 url = "http://localhost:8030/v1/systemone"
 api_key_env = "MLX_API_KEY"       # the variable that holds the key; or api_key = "…"
 # model = "pplx-decider-v1.3"     # sent along when the server serves several
-threshold = 0.9                   # the probability from which an answer counts
+threshold = 0.9                   # the probability from which a verdict on a memory counts
+same_threshold = 0.9              # … from which two memories say the same
+scope_threshold = 0.7             # … from which a fact holds on the whole machine
 timeout = "5m"                    # how long one request may take (10s to 8m); it is tried three times
 ```
 
@@ -109,6 +111,8 @@ A decision model is a classifier, not a chat model: it reads a state and typed q
 The endpoint is `POST /v1/systemone` with `{"state", "questions"}`, the shape of Jev and of the servers of open models such as pplx-decider and Clef; answers are read from `answers.<key>.probabilities` (choice) and `answers.<key>.noul` (yes or no). A request is given up after `decide.timeout`; one that fails for lack of a connection, for lack of an answer or with a 5xx status is tried three times. Without `[decide]` mgd does none of the above and still distils; a model that cannot be reached is logged and skipped, and no memory is lost for it.
 
 The default threshold comes from pplx-decider-v1.3 (27B, 4-bit) on a small hand-made set of confirm, contradict and unrelated lines, half of them differing from the memory in one value: its right verdicts scored 0.81 to 0.998 and its one wrong verdict 0.55. On the same set two Clef models put right and wrong answers closer together. That is fifteen cases, not an evaluation: keep `distill.verify = "log"` until the verdicts on your own sessions look right.
+
+The other two thresholds come from real memories and the same model. A new memory and the one that did say the same scored 0.99 and more; the nearest memory that did not, 0.31 at most. Of facts learnt outside a repository, those about the network and the system scored 0.97 and more for the whole machine, a habit of the user 0.75, the path of one tool's directory 0.50. `mgd run` and the log print the probability of every such decision, also when nothing follows from it (`nearest: … (0.31)`, `keeps its scope: … 0.50`), so the thresholds can be judged on your own data.
 
 Decisions are not counted against `max_calls_per_hour`; that budget is for the distiller.
 

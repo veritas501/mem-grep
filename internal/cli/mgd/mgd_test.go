@@ -321,7 +321,7 @@ func TestEnvFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "env"), []byte(env), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out, code = run(t, "", "status"); code != 0 || !strings.Contains(out, "decide     http://127.0.0.1:1/v1/systemone (an answer counts from 0.90 on)") ||
+	if out, code = run(t, "", "status"); code != 0 || !strings.Contains(out, "decide     http://127.0.0.1:1/v1/systemone (counts from: verdict 0.90, same 0.90, scope 0.70)") ||
 		os.Getenv("MGD_TEST_ENV_FILE_KEY") != "secret-1" || strings.Contains(out, "secret-1") {
 		t.Fatalf("status with the env file: exit %d\n%s", code, out)
 	}
@@ -512,7 +512,9 @@ func TestDuplicatesAndPromotion(t *testing.T) {
 	old := seed("/home/dev/projects/shop-api")
 	out, code := run(t, "", "run", "--backfill", "2020-01-01")
 	if code != 0 || !strings.Contains(out, "+ "+old+"  [feedback]  /home/dev/projects/shop-api  (live, merged: says the same as "+old+" (0.97))") ||
-		!strings.Contains(out, "4 memories written") || !strings.Contains(out, " decisions\n") {
+		!strings.Contains(out, "4 memories written") || !strings.Contains(out, " decisions\n") ||
+		// every decision is reported with its probability, also when nothing follows from it
+		!strings.Contains(out, `"writes-chinese" keeps its scope: it holds everywhere with 0.95`) {
 		t.Fatalf("run: exit %d\n%s", code, out)
 	}
 	files, _ := filepath.Glob(filepath.Join(home, "memories", "*.md"))
@@ -546,11 +548,28 @@ func TestDuplicatesAndPromotion(t *testing.T) {
 		t.Fatalf("%s", out)
 	}
 
+	// below the threshold nothing is merged, and the nearest memory is named with its probability
+	_, home = world(t)
+	distiller(t, home, answer)
+	decideServer(t, home)
+	cfg, _ := os.ReadFile(filepath.Join(home, "config.toml"))
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), append(cfg, []byte("same_threshold = 0.98\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old = seed("/home/dev/projects/shop-api")
+	out, code = run(t, "", "run", "--backfill", "2020-01-01")
+	if code != 0 || !strings.Contains(out, "-test-database  [feedback]  /home/dev/projects/shop-api  (live, nearest: "+old+" (0.97))") || strings.Contains(out, "merged") {
+		t.Fatalf("run with a higher threshold: exit %d\n%s", code, out)
+	}
+	if files, _ = filepath.Glob(filepath.Join(home, "memories", "*.md")); len(files) != 5 {
+		t.Fatalf("want both memories kept: %v", files)
+	}
+
 	// an endpoint that cannot be reached costs no memory
 	_, home = world(t)
 	distiller(t, home, answer)
 	distill.RetryWait = time.Millisecond
-	cfg, _ := os.ReadFile(filepath.Join(home, "config.toml"))
+	cfg, _ = os.ReadFile(filepath.Join(home, "config.toml"))
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), append(cfg, []byte("\n[decide]\nurl = \"http://127.0.0.1:1/v1/systemone\"\n")...), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -587,6 +606,26 @@ func TestScopeByDecision(t *testing.T) {
 		if code != 0 || !strings.Contains(out, want) {
 			t.Fatalf("run lacks %q: exit %d\n%s", want, code, out)
 		}
+	}
+
+	// the threshold is a setting: above what the model says, the memory stays where it was learnt
+	_, home = world(t)
+	distiller(t, home, `[{"name":"compose-for-databases","type":"reference","scope":"project","description":"databases for tests are started with docker compose on this machine",
+  "body":"On this machine test databases run under docker compose.","evidence":["2.1"]}]`)
+	decideServer(t, home)
+	cfg, _ := os.ReadFile(filepath.Join(home, "config.toml"))
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), append(cfg, []byte("scope_threshold = 0.96\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code = run(t, "", "run", "--backfill", "2020-01-01"); code != 0 || !strings.Contains(out, `"compose-for-databases" keeps its scope: it holds everywhere with 0.95`) ||
+		!strings.Contains(out, "-compose-for-databases  [reference]  /home/dev/projects/shop-api  (live)") {
+		t.Fatalf("run with a higher threshold: exit %d\n%s", code, out)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), append(cfg, []byte("same_threshold = 0.4\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code = run(t, "", "run"); code != 2 || !strings.Contains(out, "decide.same_threshold must be above 0.5 and below 1") {
+		t.Fatalf("a bad threshold: exit %d\n%s", code, out)
 	}
 }
 

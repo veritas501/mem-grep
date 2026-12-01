@@ -26,7 +26,9 @@ import (
 //	url = "http://host:8030/v1/systemone"
 //	api_key_env = "MLX_API_KEY"      # or api_key = "…" (keep the file private)
 //	# model = "pplx-decider-v1.3"    # sent along when the server serves several
-//	threshold = 0.9                  # the probability from which an answer counts
+//	threshold = 0.9                  # the probability from which a verdict on a memory counts
+//	same_threshold = 0.9             # … from which two memories say the same
+//	scope_threshold = 0.7            # … from which a fact holds on the whole machine
 //	timeout = "5m"                   # how long one request may take before it is tried again
 type Settings struct {
 	Distill DistillSettings `toml:"distill"`
@@ -54,10 +56,18 @@ type Endpoint struct {
 	Model     string `toml:"model"`
 	APIKey    string `toml:"api_key"`
 	APIKeyEnv string `toml:"api_key_env"`
-	// Threshold is the probability from which an answer of the decision model counts. The
+	// Threshold is the probability from which a verdict on a memory on probation counts. The
 	// default, 0.9, comes from pplx-decider-v1.3 on a small hand-made set: its right verdicts
 	// scored 0.81 to 0.998, its wrong one 0.55.
 	Threshold float64 `toml:"threshold"`
+	// SameThreshold is the probability from which a new memory says what a known one says. On
+	// real memories the same model gave the memory that did say the same 0.99 and more, and the
+	// nearest one that did not 0.31 at most.
+	SameThreshold float64 `toml:"same_threshold"`
+	// ScopeThreshold is the probability from which a fact learnt outside any repository holds
+	// on the whole machine. Real cases: a habit of the user scored 0.75, facts about the network
+	// and the system 0.97 and more, the path of one tool's directory 0.50.
+	ScopeThreshold float64 `toml:"scope_threshold"`
 	// Timeout is how long one request may take; a request is tried three times. The longest
 	// question mgd asks (forty memories to choose from) took a 27B model on an M4 about half a
 	// minute, about a minute with another model busy beside it.
@@ -133,7 +143,7 @@ func SettingsPath(home string) string { return filepath.Join(home, "config.toml"
 // unknown key is an error: a misspelt setting must not be ignored silently.
 func LoadSettings(home string) (Settings, error) {
 	s := Settings{Distill: DistillSettings{Idle: Duration(10 * time.Minute), Interval: Duration(5 * time.Minute), MaxCallsPerHour: 60,
-		TTL: Duration(30 * 24 * time.Hour), MaxChars: 30000, Verify: VerifyLog}, Decide: Endpoint{Threshold: 0.9, Timeout: Duration(5 * time.Minute)}}
+		TTL: Duration(30 * 24 * time.Hour), MaxChars: 30000, Verify: VerifyLog}, Decide: Endpoint{Threshold: 0.9, SameThreshold: 0.9, ScopeThreshold: 0.7, Timeout: Duration(5 * time.Minute)}}
 	path := SettingsPath(home)
 	meta, err := toml.DecodeFile(path, &s)
 	if errors.Is(err, os.ErrNotExist) {
@@ -148,8 +158,10 @@ func LoadSettings(home string) (Settings, error) {
 	if v := s.Distill.Verify; v != VerifyOff && v != VerifyLog && v != VerifyOn {
 		return s, fmt.Errorf("%s: distill.verify is %q: use off, log or on", path, v)
 	}
-	if t := s.Decide.Threshold; t <= 0.5 || t >= 1 {
-		return s, fmt.Errorf("%s: decide.threshold must be above 0.5 and below 1", path)
+	for name, t := range map[string]float64{"threshold": s.Decide.Threshold, "same_threshold": s.Decide.SameThreshold, "scope_threshold": s.Decide.ScopeThreshold} {
+		if t <= 0.5 || t >= 1 {
+			return s, fmt.Errorf("%s: decide.%s must be above 0.5 and below 1", path, name)
+		}
 	}
 	if t := time.Duration(s.Decide.Timeout); t < 10*time.Second || t > 8*time.Minute {
 		// three tries of more than eight minutes outlast the lock of a pass (lock.go: staleAfter)

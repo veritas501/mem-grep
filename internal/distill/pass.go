@@ -418,10 +418,10 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 						opt.Tick()
 					}
 					if trusted(m) {
-						rep.Decisions += rescope(ctx, opt.Decide, &m, p, set.Decide.Threshold, logf)
+						rep.Decisions += rescope(ctx, opt.Decide, &m, p, set.Decide.ScopeThreshold, logf)
 					}
 					all, _ := List(store.MemoryDir())
-					t, found, err := findTwin(ctx, opt.Decide, m, all, set.Decide.Threshold, now)
+					t, found, err := findTwin(ctx, opt.Decide, m, all, set.Decide.SameThreshold, now)
 					rep.Decisions++
 					if ctx.Err() != nil {
 						return rep, ctx.Err()
@@ -429,17 +429,20 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 					switch {
 					case err != nil:
 						logf("%s  the decision model failed, %q is kept without looking for duplicates: %v", p.Info.Ref(), c.Name, err)
-					case found && t.promote:
+					case found && t.same && t.promote:
 						// the same habit in a second project: one global memory instead of two
 						m.Name, m.Project, m.Repo = t.old.Name, "", ""
 						m.ID = MemoryID("", m.Name)
 						m.Evidence = append(m.Evidence, t.old.Evidence...)
 						replaced, note = t.old.ID, fmt.Sprintf(", made global: says the same as %s (%.2f)", t.old.ID, t.p)
 						rep.Promoted++
-					case found:
+					case found && t.same:
 						m.Name, m.Project, m.Repo, m.ID = t.old.Name, t.old.Project, t.old.Repo, t.old.ID
 						note = fmt.Sprintf(", merged: says the same as %s (%.2f)", t.old.ID, t.p)
 						rep.Merged++
+					case found && t.p >= 0.05:
+						// below the threshold: reported, so that the threshold can be judged
+						note = fmt.Sprintf(", nearest: %s (%.2f)", t.old.ID, t.p)
 					}
 				}
 				if old, ok := store.Get(m.ID); ok {
@@ -494,6 +497,8 @@ func rescope(ctx context.Context, decide Decider, m *Memory, p Pending, threshol
 		m.Project, m.Repo = "", ""
 		m.ID = MemoryID("", m.Name)
 		logf("%s  %q is made global: learnt outside any repository, and it holds everywhere (%.2f)", p.Info.Ref(), m.Name, prob)
+	default:
+		logf("%s  %q keeps its scope: it holds everywhere with %.2f", p.Info.Ref(), m.Name, prob)
 	}
 	return 1
 }

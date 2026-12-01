@@ -180,7 +180,7 @@ func statusCmd(a *app) *cobra.Command {
 			case d.APIKey == "" && d.APIKeyEnv != "" && os.Getenv(d.APIKeyEnv) == "":
 				a.printf("decide     %s, but $%s is not set: put it into %s\n", d.URL, d.APIKeyEnv, filepath.Join(a.store.Home, "env"))
 			default:
-				a.printf("decide     %s (an answer counts from %.2f on)\n", d.URL, d.Threshold)
+				a.printf("decide     %s (counts from: verdict %.2f, same %.2f, scope %.2f)\n", d.URL, d.Threshold, d.SameThreshold, d.ScopeThreshold)
 			}
 
 			l, err := distill.LoadLedger(a.store.Home)

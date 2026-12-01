@@ -53,7 +53,7 @@ working directory) and prints the memories as additional context. In ~/.claude/s
 			if err != nil && !hook {
 				return err
 			}
-			ms, warn, err := distill.Recall(cmd.Context(), a.store, distill.RecallOptions{Cwd: cwd, Task: task, Decide: distill.HTTPDecider(set.Decide), Threshold: set.Decide.Threshold, Limit: limit, Now: a.now()})
+			ms, warn, err := distill.Recall(cmd.Context(), a.store, distill.RecallOptions{Cwd: cwd, Task: task, Decide: distill.HTTPDecider(set.Decide), Threshold: 0.5, Limit: limit, Now: a.now()})
 			if hook {
 				text, _ := distill.RecallText(ms, maxChars)
 				if err != nil || text == "" {

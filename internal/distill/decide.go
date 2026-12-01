@@ -217,9 +217,11 @@ func sameAs(ctx context.Context, decide Decider, m Memory, others []Memory) (int
 	return best, bestP, nil
 }
 
-// twin is what a new memory duplicates.
+// twin is the known memory nearest to a new one.
 type twin struct {
 	old Memory
+	// same: the probability reaches the threshold, the two say the same.
+	same bool
 	// promote: the user said the same in another project, so the memory belongs to every project.
 	promote bool
 	p       float64
@@ -228,7 +230,8 @@ type twin struct {
 // habit reports whether a memory is the user's own word about themselves or their way of working.
 func habit(m Memory) bool { return (m.Type == "user" || m.Type == "feedback") && trusted(m) }
 
-// findTwin looks among the store's memories for one that says what m says. In m's own project
+// findTwin looks among the store's memories for the one nearest to what m says; found is false
+// when there is none to compare with. In m's own project
 // or among the global ones that is a duplicate; in another project it counts only when both are
 // the user's habits, and then promotes. A memory of the same id is not a twin: merge handles it.
 func findTwin(ctx context.Context, decide Decider, m Memory, known []Memory, threshold float64, now time.Time) (twin, bool, error) {
@@ -250,11 +253,11 @@ func findTwin(ctx context.Context, decide Decider, m Memory, known []Memory, thr
 		return (others[i].Project == m.Project || others[i].Project == "") && !(others[j].Project == m.Project || others[j].Project == "")
 	})
 	i, p, err := sameAs(ctx, decide, m, others)
-	if err != nil || i < 0 || p < threshold {
+	if err != nil || i < 0 {
 		return twin{}, false, err
 	}
 	k := others[i]
-	return twin{old: k, p: p, promote: k.Project != m.Project && k.Project != ""}, true, nil
+	return twin{old: k, p: p, same: p >= threshold, promote: k.Project != m.Project && k.Project != ""}, true, nil
 }
 
 // relevance asks, for each memory, how likely it matters for a task.
