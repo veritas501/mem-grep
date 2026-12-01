@@ -5,8 +5,8 @@
 # git metadata report "dev"; a plain `go run` / `go build` reports dev / none / unknown.
 
 # mg: mem-grep, rg-style search over agent sessions with no index, model or network.
-# mgd: distils memories out of sessions (passes, a daemon, the memory store, recall).
-BINARIES := mg mgd
+#     "mg mem" and "mg --daemon" distil memories out of those sessions (docs/mem-distill.md).
+BINARIES := mg
 MODULE   := github.com/veritas501/mem-grep
 BIN_DIR  := bin
 PREFIX  ?= $(HOME)/.local/bin
@@ -34,7 +34,7 @@ all: lint test build
 help: ## List targets
 	@grep -E '^[a-z]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-8s %s\n", $$1, $$2}'
 
-build: ## Build bin/mg and bin/mgd with the version injected
+build: ## Build bin/mg with the version injected
 	@mkdir -p $(BIN_DIR)
 	@for b in $(BINARIES); do echo "go build -o $(BIN_DIR)/$$b ./cmd/$$b"; go build $(GO_FLAGS) -o $(BIN_DIR)/$$b ./cmd/$$b || exit 1; done
 

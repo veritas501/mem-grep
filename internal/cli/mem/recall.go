@@ -1,4 +1,4 @@
-package mgd
+package mem
 
 import (
 	"encoding/json"
@@ -28,7 +28,7 @@ Memories on probation are marked unreviewed; expired ones are left out.
 --hook is for Claude Code's SessionStart hook: it reads the hook's JSON on standard input (for the
 working directory) and prints the memories as additional context. In ~/.claude/settings.json:
 
-  {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "mgd recall --hook"}]}]}}`,
+  {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "mg mem recall --hook"}]}]}}`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if hook {
@@ -65,7 +65,7 @@ working directory) and prints the memories as additional context. In ~/.claude/s
 				return err
 			}
 			if warn != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "mgd: the decision model failed, showing the usual order: %v\n", warn)
+				fmt.Fprintf(cmd.ErrOrStderr(), "mg: the decision model failed, showing the usual order: %v\n", warn)
 			}
 			text, left := distill.RecallText(ms, maxChars)
 			if text == "" {

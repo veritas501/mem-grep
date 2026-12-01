@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// State is what the daemon remembers between passes and what mgd status reports:
+// State is what the daemon remembers between passes and what mg mem status reports:
 // $MG_HOME/state.json.
 type State struct {
 	path string

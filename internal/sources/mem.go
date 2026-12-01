@@ -1,6 +1,6 @@
 package sources
 
-// mem adapter — the memories mem-grep's own distillation keeps (mgd, docs/mem-distill.md):
+// mem adapter — the memories mem-grep's own distillation keeps (mg mem, docs/mem-distill.md):
 // $MG_HOME/memories/<id>.md, one Markdown file per accepted memory:
 //
 //	---
@@ -10,9 +10,9 @@ package sources
 //	project: /home/dev/shop        # the working directory it applies to; empty for every project
 //	evidence: [omp:01a181a6-b02b#2, zcode:78b4656a-f8dd#4]
 //	created: 2026-11-24T09:00:00Z
-//	origin: auto                   # auto (distilled by an mgd pass) | manual (mgd add)
-//	expires: 2026-12-24T09:00:00Z  # only on what no user line backs, until mgd accept
-//	reviewed: true                 # set by mgd accept
+//	origin: auto                   # auto (distilled by a pass) | manual (mg mem add)
+//	expires: 2026-12-24T09:00:00Z  # only on what no user line backs, until mg mem accept
+//	reviewed: true                 # set by mg mem accept
 //	repo: github.com/dev/shop      # the project's git remote, when it has one
 //	anchors: ["5433", ".env.test"] # strings of the text by which later sessions are checked against it
 //	confirmed: [omp:0a1b2c3d-4e5f#7@2026-11-09]   # turns that showed it still holds
@@ -24,7 +24,7 @@ package sources
 // A memory is rendered as one turn of `memory` lines, like ZCode's (memory.go), with an
 // `[evidence: …]` line naming the turns it was distilled from, and an `[unreviewed, expires …]`
 // line while it is on probation or a `[disputed by …]` line once a later turn contradicted it. mg shows expired memories too: it searches what was written;
-// leaving them out of new sessions is mgd recall's job.
+// leaving them out of new sessions is mg mem recall's job.
 
 import (
 	"encoding/json"

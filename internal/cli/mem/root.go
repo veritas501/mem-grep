@@ -1,10 +1,10 @@
-// Package mgd implements mgd: it distils memories out of past sessions and hands them to new ones.
+// Package mem implements "mg mem" and the daemon behind "mg --daemon": it distils memories out of past sessions and hands them to new ones.
 //
-// mg stays offline and stateless; mgd is where state lives ($MG_HOME: its settings, a ledger of
+// Searching stays offline and stateless; this is where state lives ($MG_HOME: its settings, a ledger of
 // processed turns, the memory store) and where a model is used: a pass starts a headless agent to
 // judge what is worth keeping (internal/distill). Like mg, its output is for agents: one line per
 // item, footers starting with "-- " that name the next command, errors on stderr.
-package mgd
+package mem
 
 import (
 	"errors"
@@ -24,33 +24,37 @@ import (
 	"github.com/veritas501/mem-grep/internal/ir"
 	"github.com/veritas501/mem-grep/internal/sources"
 	"github.com/veritas501/mem-grep/internal/util"
-	"github.com/veritas501/mem-grep/internal/version"
 )
 
-const long = `mgd turns past coding-agent sessions into memories. A pass looks at the sessions that are over,
-shows a distiller (a headless pi of its own) the turns where something probably happened, checks
-every memory it proposes and keeps what passes. What the user said goes live; what an agent or a
-tool said goes live on probation and expires unless it is accepted.
+const long = `Memories distilled out of past sessions. A pass looks at the sessions that are over, shows a
+distiller (a headless pi of its own) the turns where something probably happened, checks every
+memory it proposes and keeps what passes. What the user said goes live; what an agent or a tool
+said goes live on probation and expires unless it is accepted.
 
-  mgd daemon                           stay in the background, a pass every few minutes
-  mgd run                              one pass now
-  mgd status                           the daemon, the last pass, what is waiting
-  mgd recall                           the memories a session in this directory should start with
-  mgd list / mgd review                the memories; those on probation
-  mgd accept ID… | --all               keep memories for good
-  mgd reject ID… / mgd rm ID…          delete them
-  mgd add --name … --evidence REF#N    write a memory by hand
+The passes are run by a daemon that mg starts by itself once $MG_HOME/config.toml exists
+(mg --daemon runs it in the foreground; MG_NO_DAEMON=1 keeps mg from starting it).
+
+  mg mem status                           the daemon, the last pass, what is waiting
+  mg mem recall                           the memories a session in this directory should start with
+  mg mem list / mg mem review             the memories; those on probation
+  mg mem accept ID… | --all               keep memories for good
+  mg mem reject ID… / mg mem rm ID…       delete them
+  mg mem add --name … --evidence REF#N    write a memory by hand
+  mg mem run                              one pass now, in the foreground
 
 Looking at the work (nothing here calls a model):
-  mgd pending                          sessions with turns nobody has read for memories yet
-  mgd read REF                         those turns
-  mgd mark REF | --pending             record sessions as read without distilling them
+  mg mem pending                          sessions with turns nobody has read for memories yet
+  mg mem read REF                         those turns
+  mg mem mark REF | --pending             record sessions as read without distilling them
 
 Everything lives in $MG_HOME (default ~/.local/share/mem-grep): config.toml, ledger.json, memories/.`
 
 type exitCode int
 
 func (e exitCode) Error() string { return fmt.Sprintf("exit %d", int(e)) }
+
+// ExitCode is the status mg exits with for this error (cli/mg.Execute).
+func (e exitCode) ExitCode() int { return int(e) }
 
 // app is what every command needs: where the state is and which sessions exist.
 type app struct {
@@ -74,14 +78,13 @@ func (a *app) files() ([]ir.SourceFile, error) {
 
 func (a *app) printf(format string, args ...any) { fmt.Fprintf(a.out, format, args...) }
 
-// NewRoot builds the mgd command tree.
-func NewRoot() *cobra.Command {
+// NewCommand builds "mg mem": the memory commands, and the daemon behind "mg --daemon".
+func NewCommand() *cobra.Command {
 	a := &app{now: time.Now}
 	root := &cobra.Command{
-		Use:           "mgd",
-		Short:         "Distill memories out of past sessions and keep them where mg finds them",
+		Use:           "mem",
+		Short:         "Memories distilled out of past sessions: recall, review, the daemon's state",
 		Long:          long,
-		Version:       version.Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
@@ -91,29 +94,8 @@ func NewRoot() *cobra.Command {
 			return distill.LoadEnv(a.store.Home)
 		},
 	}
-	root.SetVersionTemplate(version.String("mgd") + "\n")
-	root.CompletionOptions.DisableDefaultCmd = true
-	root.AddCommand(runCmd(a), daemonCmd(a), statusCmd(a), serviceCmd(a), recallCmd(a), pendingCmd(a), readCmd(a), markCmd(a), addCmd(a), reviewCmd(a), acceptCmd(a), rejectCmd(a), listCmd(a), rmCmd(a),
-		&cobra.Command{Use: "version", Short: "Print the build identity", Args: cobra.NoArgs, Run: func(cmd *cobra.Command, _ []string) {
-			fmt.Fprintln(cmd.OutOrStdout(), version.String("mgd"))
-		}})
+	root.AddCommand(runCmd(a), daemonCmd(a), statusCmd(a), recallCmd(a), pendingCmd(a), readCmd(a), markCmd(a), addCmd(a), reviewCmd(a), acceptCmd(a), rejectCmd(a), listCmd(a), rmCmd(a))
 	return root
-}
-
-// Execute runs mgd and returns its exit status: 0 done, 1 nothing to do, 2 error.
-func Execute(args []string) int {
-	root := NewRoot()
-	root.SetArgs(args)
-	err := root.Execute()
-	var code exitCode
-	switch {
-	case err == nil:
-		return 0
-	case errors.As(err, &code):
-		return int(code)
-	}
-	fmt.Fprintln(os.Stderr, "mgd: "+err.Error())
-	return 2
 }
 
 func agentKinds(names []string) ([]ir.SourceKind, error) {
@@ -244,7 +226,7 @@ func pendingCmd(a *app) *cobra.Command {
 			if len(shown) < len(ps) {
 				a.printf("; showing %d (raise -n)", len(shown))
 			}
-			a.printf("; read one: mgd read %s\n", shown[0].Info.Ref())
+			a.printf("; read one: mg mem read %s\n", shown[0].Info.Ref())
 			return nil
 		},
 	}
@@ -319,9 +301,9 @@ func readCmd(a *app) *cobra.Command {
 				a.printf("-- %s without a signal left out (drop --signals to read them)\n", plural(skipped, "turn"))
 			}
 			if last < len(p.Turns) {
-				a.printf("-- stopped at turn %d of %d (--max-chars %d); `mgd mark %s#%d` records these as read, then read on\n", last, len(p.Turns), maxChars, ref, last)
+				a.printf("-- stopped at turn %d of %d (--max-chars %d); `mg mem mark %s#%d` records these as read, then read on\n", last, len(p.Turns), maxChars, ref, last)
 			} else {
-				a.printf("-- end of session; a pass distils it (mgd run), `mgd mark %s` records it as read without one\n", ref)
+				a.printf("-- end of session; a pass distils it (mg mem run), `mg mem mark %s` records it as read without one\n", ref)
 			}
 			return nil
 		},
@@ -340,11 +322,11 @@ func markCmd(a *app) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "mark REF[#N]... | --pending [--until WHEN] [-p TEXT] [-a AGENT]",
 		Short: "Record that a session (or its first N turns) has been read for memories",
-		Long: `Record that a session has been read for memories, so mgd pending no longer lists it; with #N,
+		Long: `Record that a session has been read for memories, so mg mem pending no longer lists it; with #N,
 only its first N turns. Mark a session also when nothing in it was worth keeping.
 
 --pending marks every session the selection flags choose without reading it: the way to leave an
-old history behind, e.g. mgd mark --pending --until 30d.`,
+old history behind, e.g. mg mem mark --pending --until 30d.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if allPending {
 				if len(args) > 0 {
@@ -399,7 +381,7 @@ old history behind, e.g. mgd mark --pending --until 30d.`,
 			if err := l.Save(); err != nil {
 				return err
 			}
-			a.printf("-- next: mgd pending\n")
+			a.printf("-- next: mg mem pending\n")
 			return nil
 		},
 	}
@@ -423,7 +405,7 @@ func addCmd(a *app) *cobra.Command {
   --type project    goals, constraints and decisions of a project that the code does not show
   --type reference  where things are: URLs, dashboards, commands, hosts
 
-Every memory names the turns it comes from (--evidence agent:id#turn, repeatable): mgd checks that
+Every memory names the turns it comes from (--evidence agent:id#turn, repeatable): mg checks that
 they exist, and a reader can open them with mg show. The memory belongs to the project of its
 first evidence turn unless --project DIR or --global says otherwise. The same name in the same
 project replaces the memory.`,
@@ -468,7 +450,7 @@ project replaces the memory.`,
 				return err
 			}
 			a.printf("%s  added  [%s]  %s\n", m.ID, m.Type, scope(m.Project))
-			a.printf("-- live: mg -r memory finds it, mgd recall hands it to new sessions\n")
+			a.printf("-- live: mg -r memory finds it, mg mem recall hands it to new sessions\n")
 			return nil
 		},
 	}
@@ -556,7 +538,7 @@ are live, marked unreviewed, and expire unless accepted. Check a claim with mg s
 			for _, m := range ms {
 				printMemory(a, m, true)
 			}
-			a.printf("-- %s on probation; check a claim with `mg show <evidence>`; then: mgd accept ID… | --all, mgd reject ID… | --all\n", plural(len(ms), "memory"))
+			a.printf("-- %s on probation; check a claim with `mg show <evidence>`; then: mg mem accept ID… | --all, mg mem reject ID… | --all\n", plural(len(ms), "memory"))
 			return nil
 		},
 	}
@@ -653,7 +635,7 @@ func listCmd(a *app) *cobra.Command {
 					probation++
 				}
 			}
-			a.printf("-- %s in %s; %d on probation (mgd review)\n", plural(n, "memory"), a.store.MemoryDir(), probation)
+			a.printf("-- %s in %s; %d on probation (mg mem review)\n", plural(n, "memory"), a.store.MemoryDir(), probation)
 			if n == 0 {
 				return exitCode(1)
 			}

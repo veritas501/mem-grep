@@ -50,7 +50,11 @@ The footer ("-- …") says how many turns matched and what to try next. Sessions
 first and the search stops once older ones cannot make the -n newest; the count then reads
 "at least" (-n 0 for exact totals). --json prints JSON Lines.
 Exit status: 0 = matches, 1 = no matches, 2 = error, 3 = nothing found but --timeout cut the search
-short (inconclusive). --max-chars N caps what is printed.`
+short (inconclusive). --max-chars N caps what is printed.
+
+Memories: mg mem recall prints what earlier sessions learnt about the user and this project
+(mg mem --help). They are distilled by a daemon that mg starts by itself once
+$MG_HOME/config.toml exists; mg --daemon runs it in the foreground. Searching never needs it.`
 
 type options struct {
 	agents   []string
@@ -79,6 +83,9 @@ type options struct {
 type exitCode int
 
 func (e exitCode) Error() string { return fmt.Sprintf("exit %d", int(e)) }
+
+// ExitCode is the status mg exits with for this error.
+func (e exitCode) ExitCode() int { return int(e) }
 
 // errNoMatch makes the command exit 1 without printing an error.
 var errNoMatch = exitCode(1)
@@ -171,17 +178,20 @@ func addSearchFlags(c *cobra.Command, o *options) {
 	}
 }
 
-// Execute runs mg and returns its exit status.
-func Execute(args []string) int {
+// Execute runs mg with the given arguments and returns its exit status. extra are commands
+// added beside mg's own (cmd/mg adds "mem": it is wired there, not here, so that this package
+// stays free of everything that has state or talks to a model).
+func Execute(args []string, extra ...*cobra.Command) int {
 	root := NewRoot()
+	root.AddCommand(extra...)
 	root.SetArgs(args)
 	err := root.Execute()
-	var code exitCode
+	var code interface{ ExitCode() int }
 	switch {
 	case err == nil:
 		return 0
 	case errors.As(err, &code):
-		return int(code)
+		return code.ExitCode()
 	default:
 		fmt.Fprintln(root.ErrOrStderr(), "mg: "+err.Error())
 		return 2

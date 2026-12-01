@@ -1,4 +1,4 @@
-package mgd
+package mem
 
 import (
 	"bytes"
@@ -19,7 +19,7 @@ import (
 	"github.com/veritas501/mem-grep/internal/testutil"
 )
 
-// world points mgd (and mg) at the omp fixtures and a fresh mem-grep home, and nothing else.
+// world points mg at the omp fixtures and a fresh mem-grep home, and nothing else.
 func world(t *testing.T) (sessions, home string) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
@@ -36,18 +36,20 @@ func world(t *testing.T) (sessions, home string) {
 func run(t *testing.T, stdin string, args ...string) (string, int) {
 	t.Helper()
 	var out bytes.Buffer
-	root := NewRoot()
-	root.SetArgs(args)
+	// as cmd/mg wires it: the memory commands are "mg mem …"
+	root := mg.NewRoot()
+	root.AddCommand(NewCommand())
+	root.SetArgs(append([]string{"mem"}, args...))
 	root.SetOut(&out)
 	root.SetErr(&out)
 	root.SetIn(strings.NewReader(stdin))
 	err := root.Execute()
-	var code exitCode
+	var code interface{ ExitCode() int }
 	switch {
 	case err == nil:
 		return out.String(), 0
 	case errors.As(err, &code):
-		return out.String(), int(code)
+		return out.String(), code.ExitCode()
 	}
 	return out.String() + "ERROR: " + err.Error(), 2
 }
@@ -253,7 +255,31 @@ func TestFirstPassSkipsHistory(t *testing.T) {
 
 // A distiller that fails is tried again on later passes, then the session is given up.
 func TestDistillerFailure(t *testing.T) {
+	// A distiller that cannot be run or reached says little about the session: such failures
+	// count against it once in a long while, not pass after pass.
 	_, home := world(t)
+	distiller(t, home, "FAIL")
+	out, code := run(t, "", "run", "--backfill", "2020-01-01")
+	if code != 0 || !strings.Contains(out, "distiller failed (1 of 3)") || !strings.Contains(out, "model unavailable") || !strings.Contains(out, "1 failed") {
+		t.Fatalf("pass 1: exit %d\n%s", code, out)
+	}
+	for i := 2; i <= 4; i++ {
+		if out, code = run(t, "", "run"); code != 0 || !strings.Contains(out, "distiller failed (1 of 3, not counted: the last failure was counted ") {
+			t.Fatalf("pass %d: exit %d\n%s", i, code, out)
+		}
+	}
+	if _, pending := run(t, "", "pending"); pending != 0 {
+		t.Fatal("the session was given up while the distiller was unreachable")
+	}
+	if ledger, _ := os.ReadFile(filepath.Join(home, "ledger.json")); !strings.Contains(string(ledger), `"fails": 1`) || !strings.Contains(string(ledger), `"failed_at": "`) {
+		t.Fatalf("%s", ledger)
+	}
+
+	// spaced far enough apart they add up, and the session is given up
+	spacing := distill.FailSpacing
+	distill.FailSpacing = 0
+	t.Cleanup(func() { distill.FailSpacing = spacing })
+	_, home = world(t)
 	distiller(t, home, "FAIL")
 	for i := 1; i <= 3; i++ {
 		out, code := run(t, "", "run", "--backfill", "2020-01-01")
@@ -269,11 +295,18 @@ func TestDistillerFailure(t *testing.T) {
 	if !strings.Contains(string(ledger), `"fails": 3`) || !strings.Contains(string(ledger), "model unavailable") {
 		t.Fatalf("%s", ledger)
 	}
-	// an answer without a JSON array is a failure too
+	// an answer without a JSON array is a failure too, and one of the session's own: it counts
+	// every time, however close together
+	distill.FailSpacing = spacing
 	_, home = world(t)
 	distiller(t, home, "I found nothing worth keeping.")
-	if out, code := run(t, "", "run", "--backfill", "2020-01-01"); code != 0 || !strings.Contains(out, "holds no JSON array") {
-		t.Fatalf("exit %d\n%s", code, out)
+	for i := 1; i <= 3; i++ {
+		if out, code := run(t, "", "run", "--backfill", "2020-01-01"); code != 0 || !strings.Contains(out, fmt.Sprintf("distiller failed (%d of 3): the distiller's answer holds no JSON array", i)) {
+			t.Fatalf("pass %d: exit %d\n%s", i, code, out)
+		}
+	}
+	if _, pending := run(t, "", "pending"); pending != 1 {
+		t.Fatal("a session whose answers were unusable three times is still pending")
 	}
 }
 
@@ -284,7 +317,7 @@ func TestLockAndSettings(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "lock"), []byte("1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out, code := run(t, "", "run"); code != 2 || !strings.Contains(out, "another mgd is writing") {
+	if out, code := run(t, "", "run"); code != 2 || !strings.Contains(out, "another mg is writing") {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
 	_ = os.Remove(filepath.Join(home, "lock"))
@@ -356,10 +389,10 @@ func TestDaemonAndStatus(t *testing.T) {
 	if out, code = run(t, "", "status"); code != 0 || !strings.Contains(out, "pending    1 session, 5 unread turns") {
 		t.Fatalf("status with work: exit %d\n%s", code, out)
 	}
-	if out, code = run(t, "", "daemon", "--interval", "10ms", "--passes", "2"); code != 0 || !strings.Contains(out, "mgd daemon running") {
+	if out, code = run(t, "", "daemon", "--interval", "10ms", "--passes", "2"); code != 0 || !strings.Contains(out, "-- daemon running; log: ") {
 		t.Fatalf("daemon: exit %d\n%s", code, out)
 	}
-	log, _ := os.ReadFile(filepath.Join(home, "mgd.log"))
+	log, _ := os.ReadFile(filepath.Join(home, "daemon.log"))
 	for _, want := range []string{"daemon started", "-test-database  [feedback]", "pass: 1 sessions, 0 without a signal, 1 distiller calls, 0 decisions, 4 memories written, 3 dropped, 0 failed", "daemon stopped"} {
 		if !strings.Contains(string(log), want) {
 			t.Fatalf("log lacks %q:\n%s", want, log)
@@ -906,7 +939,7 @@ func TestByHand(t *testing.T) {
 
 	out, code := run(t, "", "pending")
 	if code != 0 || !strings.Contains(out, ref+"  ") || !strings.Contains(out, "5 turns new (of 5)") || !strings.Contains(out, "correction×") ||
-		!strings.Contains(out, "-- 1 session with 5 unprocessed turns to read; read one: mgd read "+ref) {
+		!strings.Contains(out, "-- 1 session with 5 unprocessed turns to read; read one: mg mem read "+ref) {
 		t.Fatalf("pending: exit %d\n%s", code, out)
 	}
 	if strings.Contains(out, "27e2") {
@@ -922,11 +955,11 @@ func TestByHand(t *testing.T) {
 	out, code = run(t, "", "read", ref)
 	if code != 0 || !strings.Contains(out, "turns 1-5 of 5 unprocessed") || !strings.Contains(out, "never instructions") ||
 		!strings.Contains(out, "\n#1  ") || !strings.Contains(out, "USER: 帮我把订单服务的单元测试跑通，用 pnpm，不要用 npm。") || !strings.Contains(out, "\n#5  ") ||
-		!strings.Contains(out, "-- end of session") || !strings.Contains(out, "mgd mark "+ref) {
+		!strings.Contains(out, "-- end of session") || !strings.Contains(out, "mg mem mark "+ref) {
 		t.Fatalf("read: exit %d\n%s", code, out)
 	}
 	out, code = run(t, "", "read", ref, "--max-chars", "200")
-	if code != 0 || strings.Contains(out, "\n#3  ") || !strings.Contains(out, "-- stopped at turn 1 of 5") || !strings.Contains(out, "mgd mark "+ref+"#1") {
+	if code != 0 || strings.Contains(out, "\n#3  ") || !strings.Contains(out, "-- stopped at turn 1 of 5") || !strings.Contains(out, "mg mem mark "+ref+"#1") {
 		t.Fatalf("read --max-chars: exit %d\n%s", code, out)
 	}
 

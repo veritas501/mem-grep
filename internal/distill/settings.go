@@ -11,16 +11,21 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// Settings are mgd's settings: $MG_HOME/config.toml. mg has none and never reads this file.
+// Settings are those of distilling: $MG_HOME/config.toml. A search has none and never reads
+// this file; mg only looks whether it exists, to start the daemon (autostart.go).
 //
 //	[distill]
 //	model = "provider/model-id"      # the model the distiller's pi runs
+//	pi = "/full/path/to/pi"          # when pi is not on the PATH of whatever runs mg
 //	# command = ["my-distiller"]     # instead of pi: reads the prompt on stdin, prints the answer
 //	idle = "10m"                     # a session is over when nothing was written for this long
 //	interval = "5m"                  # how often the daemon looks
 //	max_calls_per_hour = 60
 //	ttl = "720h"                     # how long a memory no user line backs stays live unreviewed
 //	verify = "log"                   # check later sessions against such memories: off, log, on
+//
+//	[daemon]
+//	autostart = true                 # mg starts the daemon when none is running
 //
 //	[decide]                         # optional: the decision model (decide.go)
 //	url = "http://host:8030/v1/systemone"
@@ -32,12 +37,23 @@ import (
 //	timeout = "5m"                   # how long one request may take before it is tried again
 type Settings struct {
 	Distill DistillSettings `toml:"distill"`
+	Daemon  DaemonSettings  `toml:"daemon"`
 	Decide  Endpoint        `toml:"decide"`
+}
+
+// DaemonSettings say how the daemon comes to run.
+type DaemonSettings struct {
+	// Autostart lets every run of mg start the daemon when none is running (autostart.go).
+	Autostart bool `toml:"autostart"`
 }
 
 // DistillSettings say how a pass runs.
 type DistillSettings struct {
-	Model           string   `toml:"model"`
+	Model string `toml:"model"`
+	// Pi is the pi executable, "pi" by default. A daemon started by mg has the PATH of whatever
+	// ran mg; with a full path here pi is found from anywhere, and its directory is put on the
+	// PATH of the distiller so that the node beside it is found too.
+	Pi              string   `toml:"pi"`
 	Command         []string `toml:"command"`
 	Idle            Duration `toml:"idle"`
 	Interval        Duration `toml:"interval"`
@@ -69,7 +85,7 @@ type Endpoint struct {
 	// and the system 0.97 and more, the path of one tool's directory 0.50.
 	ScopeThreshold float64 `toml:"scope_threshold"`
 	// Timeout is how long one request may take; a request is tried three times. The longest
-	// question mgd asks (forty memories to choose from) took a 27B model on an M4 about half a
+	// question a pass asks (forty memories to choose from) took a 27B model on an M4 about half a
 	// minute, about a minute with another model busy beside it.
 	Timeout Duration `toml:"timeout"`
 }
@@ -142,7 +158,7 @@ func SettingsPath(home string) string { return filepath.Join(home, "config.toml"
 // LoadSettings reads the settings of a mem-grep home; a missing file means the defaults. An
 // unknown key is an error: a misspelt setting must not be ignored silently.
 func LoadSettings(home string) (Settings, error) {
-	s := Settings{Distill: DistillSettings{Idle: Duration(10 * time.Minute), Interval: Duration(5 * time.Minute), MaxCallsPerHour: 60,
+	s := Settings{Daemon: DaemonSettings{Autostart: true}, Distill: DistillSettings{Pi: "pi", Idle: Duration(10 * time.Minute), Interval: Duration(5 * time.Minute), MaxCallsPerHour: 60,
 		TTL: Duration(30 * 24 * time.Hour), MaxChars: 30000, Verify: VerifyLog}, Decide: Endpoint{Threshold: 0.9, SameThreshold: 0.9, ScopeThreshold: 0.7, Timeout: Duration(5 * time.Minute)}}
 	path := SettingsPath(home)
 	meta, err := toml.DecodeFile(path, &s)

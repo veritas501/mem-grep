@@ -1,4 +1,4 @@
-package mgd
+package mem
 
 import (
 	"context"
@@ -7,8 +7,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
-	"strings"
 	"syscall"
 	"time"
 
@@ -19,9 +17,9 @@ import (
 
 // The daemon is a loop of passes. It holds daemon.lock for as long as it runs (one daemon per
 // home) and the write lock only during a pass, so the other commands keep working. What it does
-// goes to $MG_HOME/mgd.log; what mgd status needs goes to state.json.
+// goes to $MG_HOME/daemon.log; what mg mem status needs goes to state.json.
 
-const logLimit = 1 << 20 // mgd.log is rotated to mgd.log.1 beyond this
+const logLimit = 1 << 20 // daemon.log is rotated to daemon.log.1 beyond this
 
 // logger appends timestamped lines to the daemon's log.
 type logger struct{ path string }
@@ -92,9 +90,9 @@ func daemonCmd(a *app) *cobra.Command {
 		Short: "Stay in the background and run a pass every few minutes",
 		Long: `Run passes for as long as the process lives: every distill.interval (default 5m) it looks for
 sessions that are over and distils them, within distill.max_calls_per_hour (60) distiller calls. It
-writes what it does to $MG_HOME/mgd.log; mgd status shows where it stands. One daemon per home.
+writes what it does to $MG_HOME/daemon.log; mg mem status shows where it stands. One daemon per home.
 
-mgd service install sets it up as a systemd user service.`,
+mg starts this by itself (docs/mem-distill.md, The daemon); mg --daemon is the same command.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			set, err := distill.LoadSettings(a.store.Home)
@@ -114,9 +112,9 @@ mgd service install sets it up as a systemd user service.`,
 			defer guard.Release()
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			log := logger{path: filepath.Join(a.store.Home, "mgd.log")}
+			log := logger{path: filepath.Join(a.store.Home, "daemon.log")}
 			log.printf("daemon started (pid %d, a pass every %s)", os.Getpid(), interval)
-			a.printf("-- mgd daemon running; log: %s\n", log.path)
+			a.printf("-- daemon running; log: %s\n", log.path)
 			alive := time.NewTicker(time.Minute)
 			defer alive.Stop()
 			next := time.NewTimer(0)
@@ -160,7 +158,7 @@ func statusCmd(a *app) *cobra.Command {
 			if pid := distill.DaemonPID(a.store.Home); pid > 0 {
 				a.printf("daemon     running (pid %d)\n", pid)
 			} else {
-				a.printf("daemon     not running (mgd daemon, or mgd service install)\n")
+				a.printf("daemon     not running (the next run of mg starts it; mg --daemon runs it in the foreground)\n")
 			}
 			state := distill.LoadState(a.store.Home)
 			if state.LastPass == "" {
@@ -192,7 +190,7 @@ func statusCmd(a *app) *cobra.Command {
 				return err
 			}
 			if l.Started == "" {
-				a.printf("pending    no pass has run yet: the first one marks the existing history read (mgd run --backfill 7d reaches back)\n")
+				a.printf("pending    no pass has run yet: the first one marks the existing history read (mg mem run --backfill 7d reaches back)\n")
 			} else {
 				ps := distill.FindPending(files, l, distill.Options{Idle: time.Duration(set.Distill.Idle), Now: now})
 				turns := 0
@@ -229,86 +227,8 @@ func statusCmd(a *app) *cobra.Command {
 				}
 			}
 			a.printf("memories   %d: %d on probation (%d expire within a week), %d expired\n", len(ms), probation, soon, expired)
-			a.printf("-- settings: %s; log: %s\n", distill.SettingsPath(a.store.Home), filepath.Join(a.store.Home, "mgd.log"))
+			a.printf("-- settings: %s; log: %s\n", distill.SettingsPath(a.store.Home), filepath.Join(a.store.Home, "daemon.log"))
 			return nil
 		},
 	}
-}
-
-const unitName = "mgd.service"
-
-// unitPath is where a systemd user unit goes.
-func unitPath() (string, error) {
-	dir := os.Getenv("XDG_CONFIG_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		dir = filepath.Join(home, ".config")
-	}
-	return filepath.Join(dir, "systemd", "user", unitName), nil
-}
-
-// unit is the service file. The daemon starts pi, so it gets the PATH of the shell that
-// installed it: a user service would otherwise not find a pi installed under the home directory.
-// Keys do not go into the unit: mgd reads them from $MG_HOME/env itself (distill.LoadEnv).
-func unit(exe string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "[Unit]\nDescription=mgd: distil memories out of coding-agent sessions\n\n[Service]\nExecStart=%s daemon\nRestart=on-failure\nRestartSec=30\nNice=10\n", exe)
-	fmt.Fprintf(&b, "Environment=PATH=%s\n", os.Getenv("PATH"))
-	if home := os.Getenv("MG_HOME"); home != "" {
-		fmt.Fprintf(&b, "Environment=MG_HOME=%s\n", home)
-	}
-	b.WriteString("\n[Install]\nWantedBy=default.target\n")
-	return b.String()
-}
-
-func serviceCmd(a *app) *cobra.Command {
-	cmd := &cobra.Command{Use: "service", Short: "Set the daemon up as a systemd user service (Linux)"}
-	cmd.AddCommand(&cobra.Command{
-		Use:   "install",
-		Short: "Write the service file and say how to start it",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if runtime.GOOS != "linux" {
-				return errors.New("systemd user services exist on Linux only; elsewhere start `mgd daemon` at login")
-			}
-			exe, err := os.Executable()
-			if err != nil {
-				return err
-			}
-			path, err := unitPath()
-			if err != nil {
-				return err
-			}
-			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-				return err
-			}
-			if err := os.WriteFile(path, []byte(unit(exe)), 0o644); err != nil {
-				return err
-			}
-			a.printf("wrote %s\n", path)
-			a.printf("-- start it now and at every login: systemctl --user daemon-reload && systemctl --user enable --now mgd\n")
-			a.printf("-- without systemd (some WSL setups): start `%s daemon` from your shell profile or a @reboot cron entry\n", exe)
-			return nil
-		},
-	}, &cobra.Command{
-		Use:   "uninstall",
-		Short: "Remove the service file",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			path, err := unitPath()
-			if err != nil {
-				return err
-			}
-			if err := os.Remove(path); err != nil {
-				return err
-			}
-			a.printf("removed %s\n", path)
-			a.printf("-- stop the running service first if it is: systemctl --user disable --now mgd\n")
-			return nil
-		},
-	})
-	return cmd
 }

@@ -14,18 +14,18 @@ import (
 	"github.com/veritas501/mem-grep/internal/util"
 )
 
-// The decision model of mgd: a classifier served over HTTP (POST /v1/systemone, the request
+// The decision model: a classifier served over HTTP (POST /v1/systemone, the request
 // shape of Jev, pplx-decider, Clef and their servers). It reads a state and typed questions and
-// returns a probability for every allowed answer; it writes no text. mgd asks it what a program
+// returns a probability for every allowed answer; it writes no text. A pass asks it what a program
 // cannot decide and a chat model answers without a number to hold it to:
 //
 //   - does a line of a later session confirm or contradict a memory on probation (verify.go);
 //   - does a new memory state what one in the store already states (a pass merges such
 //     memories; what the user said in two projects becomes global);
 //   - does a fact the user stated hold on the whole machine or in one project;
-//   - which memories matter for the task a session is about to do (mgd recall --task).
+//   - which memories matter for the task a session is about to do (mg mem recall --task).
 //
-// Every answer counts only from decide.threshold on. Without [decide] in the settings mgd does
+// Every answer counts only from decide.threshold on. Without [decide] in the settings a pass does
 // none of this; a model that cannot be reached is logged and skipped, never a reason to lose a
 // memory.
 

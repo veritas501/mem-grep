@@ -44,6 +44,17 @@ var systemPrompt string
 // MaxFails is how often the distiller may fail on a session before the session is given up.
 const MaxFails = 3
 
+// FailSpacing is the least time between two failures that count against a session when the
+// distiller could not be run or reached at all. Such a failure says something about the place
+// the pass runs in (no network, a key that is missing, a sandbox the daemon was started in), and
+// little about the session: counted pass after pass it would give up every waiting session
+// within a quarter of an hour. An answer that came but was unusable counts every time.
+var FailSpacing = 8 * time.Hour
+
+// maxUnreachable is how many sessions in a row the distiller may fail to answer before the
+// pass stops: there is no point in asking for the rest.
+const maxUnreachable = 3
+
 // Distiller answers a prompt: the model behind a pass. The answer holds a JSON array of
 // candidates (prompt.md).
 type Distiller func(ctx context.Context, system, user string) (string, error)
@@ -340,6 +351,7 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 		logf("first pass: %d earlier sessions marked read without reading them", len(old))
 	}
 	pending := FindPending(files, l, opt.Options)
+	unreachable := 0 // sessions in a row the distiller gave no answer for
 	// oldest first, so that a later session refines what an earlier one taught
 	for i := len(pending) - 1; i >= 0; i-- {
 		p := pending[i]
@@ -382,6 +394,7 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 			known, _ := List(store.MemoryDir())
 			rep.Calls++
 			answer, err := opt.Distill(ctx, systemPrompt, userPrompt(p, e, known))
+			noAnswer := err != nil
 			var cands []candidate
 			if err == nil {
 				cands, err = parseCandidates(answer)
@@ -392,19 +405,34 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 				}
 				rep.Failed++
 				mark := l.Sessions[p.Info.Key]
-				fails := mark.Fails + 1
+				fails, note := mark.Fails, ""
+				if last, ok := util.ParseTime(mark.FailedAt); noAnswer && ok && now.Sub(last) < FailSpacing {
+					note = ", not counted: the last failure was counted " + shortAgo(now.Sub(last)) + " ago"
+				} else {
+					fails++
+					mark.FailedAt = now.UTC().Format(time.RFC3339)
+				}
 				if fails >= MaxFails {
 					l.MarkDone(p, len(p.Turns), now)
-					mark = l.Sessions[p.Info.Key]
+					done := l.Sessions[p.Info.Key]
+					done.FailedAt = mark.FailedAt
+					mark = done
 				}
 				mark.Fails, mark.Error = fails, util.Truncate(err.Error(), 300)
 				l.Sessions[p.Info.Key] = mark
-				logf("%s  distiller failed (%d of %d): %v", p.Info.Ref(), fails, MaxFails, err)
+				logf("%s  distiller failed (%d of %d%s): %v", p.Info.Ref(), fails, MaxFails, note, err)
 				if err := l.Save(); err != nil {
 					return rep, err
 				}
+				if noAnswer {
+					if unreachable++; unreachable >= maxUnreachable {
+						logf("stopped: the distiller did not answer for %d sessions in a row; the rest waits for the next pass", unreachable)
+						return rep, nil
+					}
+				}
 				break
 			}
+			unreachable = 0
 			for _, c := range cands {
 				m, err := build(p, e, c, now, time.Duration(set.Distill.TTL))
 				if err != nil {
@@ -503,6 +531,17 @@ func rescope(ctx context.Context, decide Decider, m *Memory, p Pending, threshol
 	return 1
 }
 
+// shortAgo writes a duration the way a log reader wants it: "40s", "12m", "3h".
+func shortAgo(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	return fmt.Sprintf("%dh", int(d.Hours()))
+}
+
 // localDay is the day of a timestamp where the reader is.
 func localDay(ts string) string {
 	if t, ok := util.ParseTime(ts); ok {
@@ -540,8 +579,12 @@ func CommandDistiller(set Settings, home string) Distiller {
 			if set.Distill.Model != "" {
 				args = append(args, "--model", set.Distill.Model)
 			}
-			cmd = exec.CommandContext(ctx, "pi", args...)
+			cmd = exec.CommandContext(ctx, set.Distill.Pi, args...)
 			cmd.Env = append(os.Environ(), "PI_CODING_AGENT_DIR="+dir)
+			if filepath.Base(set.Distill.Pi) != set.Distill.Pi {
+				// pi is a script: the interpreter installed beside it must be found as well
+				cmd.Env = append(cmd.Env, "PATH="+filepath.Dir(set.Distill.Pi)+string(os.PathListSeparator)+os.Getenv("PATH"))
+			}
 			cmd.Dir = home // not a project: nothing to pick up from the working directory
 			cmd.Stdin = strings.NewReader(user)
 		}

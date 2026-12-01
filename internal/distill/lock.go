@@ -19,8 +19,8 @@ import (
 
 const staleAfter = 30 * time.Minute
 
-// ErrLocked means another mgd holds the lock.
-var ErrLocked = errors.New("another mgd is writing (the daemon, or a pass in progress)")
+// ErrLocked means another mg holds the lock.
+var ErrLocked = errors.New("another mg is writing (the daemon, or a pass in progress)")
 
 // Lock is a held lock.
 type Lock struct{ path string }

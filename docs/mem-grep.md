@@ -65,7 +65,7 @@ References use the first 13 characters of the session id: omp and Codex ids are 
 
 ### Memory files
 
-ZCode keeps what it learned about a project in Markdown files next to its sessions, and `mgd` keeps the memories distilled from any agent's sessions in mem-grep's own store ([mem-distill.md](mem-distill.md); these end with an `[evidence: …]` line naming the turns they came from). mg searches them with everything else: a memory is a session of one turn, its lines have the role `memory`, and its project is the project the memory belongs to (so `-p` and `--since`, by the file's modification time, apply).
+ZCode keeps what it learned about a project in Markdown files next to its sessions, and `mg mem` keeps the memories distilled from any agent's sessions in mem-grep's own store ([mem-distill.md](mem-distill.md); these end with an `[evidence: …]` line naming the turns they came from). mg searches them with everything else: a memory is a session of one turn, its lines have the role `memory`, and its project is the project the memory belongs to (so `-p` and `--since`, by the file's modification time, apply).
 
 ```
 $ mg -r memory mock database

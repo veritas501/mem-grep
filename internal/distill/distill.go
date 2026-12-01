@@ -1,13 +1,13 @@
-// Package distill is what mgd does: it finds the sessions nobody has read for memories yet (the
+// Package distill is what "mg mem" and the daemon do: it finds the sessions nobody has read for memories yet (the
 // ledger), has a distiller read their telling turns (pass.go), checks what it hands back and
 // keeps the memories in the store mg searches.
 //
-// It holds no model. Judging what is worth keeping is done by a headless agent mgd starts (a pi
+// It holds no model. Judging what is worth keeping is done by a headless agent a pass starts (a pi
 // of its own, see Distiller); everything a program can decide is decided here: which turns to
 // show, whether the evidence exists and who wrote it, what may go live and for how long.
 //
 //	$MG_HOME/ledger.json       session key -> turns already processed
-//	$MG_HOME/memories/<id>.md  the memories (read by mg's `mem` adapter and by mgd recall)
+//	$MG_HOME/memories/<id>.md  the memories (read by mg's `mem` adapter and by mg mem recall)
 //	$MG_HOME/lock              held by whoever is writing (lock.go)
 package distill
 
@@ -45,9 +45,11 @@ type Mark struct {
 	MtimeMs float64 `json:"mtime_ms"`
 	At      string  `json:"at"`
 	// Fails counts the distiller's failures on the unread turns; after MaxFails the session is
-	// marked read with Error, so that one bad session is not retried for ever.
-	Fails int    `json:"fails,omitempty"`
-	Error string `json:"error,omitempty"`
+	// marked read with Error, so that one bad session is not retried for ever. FailedAt is when
+	// the last one was counted (pass.go: FailSpacing).
+	Fails    int    `json:"fails,omitempty"`
+	FailedAt string `json:"failed_at,omitempty"`
+	Error    string `json:"error,omitempty"`
 }
 
 // Ledger maps session keys to marks.
@@ -305,12 +307,12 @@ type Memory struct {
 	Project     string
 	Evidence    []string
 	Created     string
-	// Origin is "auto" for what a pass distilled and "manual" for mgd add.
+	// Origin is "auto" for what a pass distilled and "manual" for mg mem add.
 	Origin string
 	// Expires is when the memory stops being recalled (RFC 3339); empty means never. A pass sets
-	// it on what no user line backs; mgd accept clears it.
+	// it on what no user line backs; mg mem accept clears it.
 	Expires string
-	// Reviewed is set by mgd accept: a person has read it.
+	// Reviewed is set by mg mem accept: a person has read it.
 	Reviewed bool
 	// Repo is the git remote of the project, so that the same repository in another directory
 	// still gets the memory.

@@ -88,20 +88,21 @@ mg --top -e 'pip install \S+' -r tool    # count distinct matches instead of lis
 
 Flags, output format, JSON lines, exit codes and recipes: [docs/mem-grep.md](docs/mem-grep.md).
 
-## Distilling memories (`mgd`)
+## Distilling memories (`mg mem`)
 
-`mgd` is the second binary. In the background it turns sessions that are over into memories: a headless agent reads the turns where something was probably learned, mgd checks what it proposes, and the memories reach later sessions through `mg -r memory` and `mgd recall`. What the user said goes live; what an agent or a tool said is live on probation: it expires unless later sessions confirm it, and leaves at once when one contradicts it.
+mg can also turn sessions that are over into memories: a headless agent reads the turns where something was probably learned, mg checks what it proposes, and the memories reach later sessions through `mg -r memory` and `mg mem recall`. What the user said goes live at once; what an agent or a tool said is on probation and expires unless a later session confirms it or you accept it.
+
+This is off until `~/.local/share/mem-grep/config.toml` exists. From then on a daemon does the work, and nothing has to be installed for it: every run of `mg` looks whether the daemon is running and starts it in the background when it is not.
 
 ```bash
-mgd daemon                      # a pass every few minutes (mgd service install: as a systemd user service)
-mgd run --backfill 7d           # one pass now, reaching back a week
-mgd status                      # the daemon, the last pass, what is waiting
-mgd recall                      # the memories of this project and of every project, for a new session
-mgd review                      # memories on probation; then: mgd accept ID… / mgd reject ID…
-mg -r memory pnpm               # memories are found by mg like any other session
+mg mem status                   # the daemon, the last pass, what is waiting
+mg mem recall                   # the memories of this project and of every project, for a new session
+mg mem review                   # memories on probation; then: mg mem accept ID… / mg mem reject ID…
+mg mem run --backfill 7d        # one pass now, in the foreground, reaching back a week
+mg --daemon                     # the daemon in the foreground (what mg starts by itself)
 ```
 
-Unlike `mg`, mgd has state, settings (`$MG_HOME/config.toml`) and uses models: the distiller it starts, and optionally a decision model (a classifier that tells whether a later session confirms a memory, and whether two memories say the same). Setup and details: [docs/mem-distill.md](docs/mem-distill.md).
+Searching stays offline and stateless. Distilling has state, settings (`$MG_HOME/config.toml`) and uses models: the distiller it starts, and optionally a decision model (a classifier that tells whether a later session confirms a memory, and whether two memories say the same). Setup and details: [docs/mem-distill.md](docs/mem-distill.md).
 
 ## Configuration
 
@@ -118,7 +119,8 @@ mg has no configuration file: everything is a flag or an environment variable, a
 | `MG_DSH_DIRS` | `~/.dsh/sessions` | DeepSeek Harness (`DSH_HOME` replaces `~/.dsh`) |
 | `MG_ZCODE_DIRS` | `~/.zcode/cli` | ZCode's CLI storage: sessions in `db/db.sqlite`, memories in `memories/projects` (`ZCODE_STORAGE_DIR` replaces `~/.zcode`; `$ZCODE_DATA_BASE_DIR/.zcode/cli` is read too when set) |
 | `MG_ANTIGRAVITY_DIRS` | `~/.gemini/antigravity-cli`, `~/.gemini/antigravity` | Antigravity's CLI (agy) and IDE; transcripts under `brain/`, titles and working directories from `conversation_summaries.db` |
-| `MG_HOME` | `~/.local/share/mem-grep` | Where mgd keeps its settings, ledger and memory store (`XDG_DATA_HOME` is honoured); mg reads `memories/` there |
+| `MG_HOME` | `~/.local/share/mem-grep` | Where distilling keeps its settings, ledger and memory store (`XDG_DATA_HOME` is honoured); a search reads `memories/` there |
+| `MG_NO_DAEMON` | unset | Set to anything: mg does not start the daemon |
 | `MG_MEM_DIRS` | `$MG_HOME/memories` | The distilled memories mg searches (`-a mem`) |
 | `MG_SUBAGENTS` | `1` | `0` leaves subagent sessions out |
 | `MG_ADVISOR` | `0` | `1` includes omp advisor runs |
@@ -135,7 +137,7 @@ An invalid `MG_SUBAGENTS` / `MG_ADVISOR` value is an error, not a silent default
 ## Documentation
 
 - [docs/mem-grep.md](docs/mem-grep.md) — query syntax, output and JSON format, recipes, performance
-- [docs/mem-distill.md](docs/mem-distill.md) — mgd: passes, the daemon, settings, recall, memory format, safety
+- [docs/mem-distill.md](docs/mem-distill.md) — `mg mem`: passes, the daemon, settings, recall, memory format, safety
 - [docs/architecture.md](docs/architecture.md) — data flow, IR and adapters, transcript notation, design decisions
 - [docs/session-formats.md](docs/session-formats.md) — each agent's session format: verified facts and where they come from
 - [docs/development.md](docs/development.md) — build, test, version injection, releases, Docker / CI, fixtures
