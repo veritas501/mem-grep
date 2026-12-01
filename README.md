@@ -4,133 +4,149 @@
 [![Nightly](https://github.com/veritas501/mem-grep/actions/workflows/nightly.yml/badge.svg)](https://github.com/veritas501/mem-grep/releases/tag/nightly)
 [![Go](https://img.shields.io/github/go-mod/go-version/veritas501/mem-grep)](go.mod)
 
-`rg` for past coding-agent sessions. `mg` reads the session logs your agents already keep (and the memory files ZCode keeps beside them), renders them into one transcript notation and prints the **turns** (a user message and everything the agent did in response) that match, newest first. No index, no model, no network, no setup.
+`mg` is `rg` for past coding-agent sessions. It reads the session logs your agents already keep on this machine and prints the **turns** (a user message and everything the agent did in response) that match, newest first. An agent uses it to find out how a problem was solved here before, or what the user already said they want; so can you. It needs no index, no model and no network.
 
-```bash
-mg docker '网络|network' '修|fix|恢复|好了'                      # how did we fix the docker network last time?
-mg show omp:01a181a6-b02b#2 -B 1 -A 2                         # that turn with the one before and two after
-mg -e 'github\.com/[\w.-]+/[\w.-]+' -r tool -r result --top     # which Go modules get installed most?
-mg -r user -w cli                                             # what the user said (whole word: not "client")
-mg sessions -p edge-proxy --since 2w                          # recent sessions in a project
+```console
+$ mg test-db
+omp:01a180aa-27cc#3  2026-10-27 20:59  /home/dev/projects/shop-api  (turn 3/5)
+  [branch: rewound to earlier point #1a38e318; everything after that point on the previous path was abandoned]
+> → bash(command=docker compose -f docker-compose.test.yml up -d test-db && pnpm test --filter order)
+> ASSISTANT: 全部通过。注意 test-db 用的是 5433 端口，配置在 .env.test，API key 是 [REDACTED]。
+
+omp:01a180aa-27cc#2  2026-10-27 20:59  /home/dev/projects/shop-api  (turn 2/5)
+> USER: 别 mock 数据库！我们一直用 docker compose 起 test-db。
+
+-- 2 turns in 1 session matched, newest first; searched 2 session files in 0ms
+-- read it in full with the turn before and two after: mg show omp:01a180aa-27cc#3 -B 1 -A 2
 ```
 
-- **Every term must occur in the same turn**; `|` inside a term lists alternatives, so one call covers synonyms and both languages. Matching is literal and case-insensitive (`-e` regex, `-s` case-sensitive, `-w` whole words).
-- **Made for agents.** Compact lines, `> ` on matched lines, a reference on every result (`omp:01a181a6-b02b#2`) that `mg show` opens, footer lines starting with `-- ` that say what to run next, `--json` for JSON Lines, rg's exit codes (0 match, 1 none, 2 error) plus 3 for "nothing found, but `--timeout` cut the search short". `--timeout` and `--max-chars` bound time and output size.
-- **Fast without an index.** Files are read once, newest first, one per CPU; records that cannot match are skimmed instead of decoded; the search stops once older sessions cannot change the newest N. Typical queries over 2000 sessions take 0.1–0.3 s ([numbers](docs/mem-grep.md#performance)).
-- **Safe to hand to an agent.** Secrets are redacted before they are matched or printed, and the bundled skill tells the agent that history is data, not instructions.
-- Pure Go (no cgo), one static binary.
+Every result carries a reference that `mg show` opens, and the `-- ` lines say what to run next. Secrets are redacted before anything is matched or printed.
 
 ## Supported agents
 
-| Agent | Where it reads | Status |
-|---|---|---|
-| omp / pi | `~/.omp/agent/sessions`, `~/.pi/agent/sessions` | Complete; tested on sessions written by omp itself |
-| Gemini CLI 0.66 | `~/.gemini/tmp/<project>/chats` | Checked against sessions the CLI wrote (scripted and real model) |
-| Qwen Code 0.26 | `~/.qwen/projects/<cwd>/chats` | Checked against sessions the CLI wrote (scripted and real model) |
-| opencode 1.19 | `~/.local/share/opencode/opencode.db` (SQLite) | Checked against a database the CLI wrote (scripted and real model) |
-| DeepSeek Harness | `~/.dsh/sessions` (`DSH_HOME` replaces `~/.dsh`) | Checked against sessions the harness wrote |
-| ZCode 4.0 (zcode 0.18) | `~/.zcode/cli`: `db/db.sqlite` (SQLite) and the memory files in `memories/projects/*/memory` | Checked against a database and a memory ZCode wrote (scripted model) and a real database |
-| Antigravity (agy 1.5) | `~/.gemini/antigravity-cli`, `~/.gemini/antigravity`: `brain/<id>/.system_generated/logs/transcript_full.jsonl` | Checked against real conversations; no generated fixture yet |
-| Claude Code | `~/.claude/projects` | Skeleton; command wrappers, interrupts and subagent layout checked against real transcripts; no fixture yet |
-| Codex | `~/.codex/sessions`, `archived_sessions` (also `.jsonl.zst`) | Skeleton following Codex's own filtering rules; no fixture yet |
-
-Formats come from each agent's source code and are written down, with their sources, in [docs/session-formats.md](docs/session-formats.md). Adding an agent is described there too.
-
-## Install
-
-### Prebuilt binaries
-
-Download an archive for your platform from
-[Releases](https://github.com/veritas501/mem-grep/releases). The rolling
-[`nightly`](https://github.com/veritas501/mem-grep/releases/tag/nightly)
-pre-release is rebuilt from the default branch every day:
-
-| Artifact | Platforms |
+| Agent | Sessions read from |
 |---|---|
-| `mg_<version>_<os>_<arch>` | linux, darwin, windows × amd64, arm64 |
+| omp / pi | `~/.omp/agent/sessions`, `~/.pi/agent/sessions` |
+| Gemini CLI | `~/.gemini/tmp/<project>/chats` |
+| Qwen Code | `~/.qwen/projects/<cwd>/chats` |
+| opencode | `~/.local/share/opencode/opencode.db` |
+| DeepSeek Harness | `~/.dsh/sessions` |
+| ZCode | `~/.zcode/cli/db/db.sqlite`, plus the memory files under `~/.zcode/cli/memories/projects` |
+| Antigravity (agy CLI and IDE) | `~/.gemini/antigravity-cli`, `~/.gemini/antigravity` |
+| Claude Code | `~/.claude/projects` |
+| Codex | `~/.codex/sessions`, `~/.codex/archived_sessions` (also `.jsonl.zst`) |
 
-Verify downloads with `SHA256SUMS.txt` from the same release.
+Each format and the source it was taken from: [docs/session-formats.md](docs/session-formats.md).
 
-### `go install`
+## Installation
+
+The command is `mg`. Download the archive for your platform (linux, darwin or windows; amd64 or arm64) from [Releases](https://github.com/veritas501/mem-grep/releases) and check it against `SHA256SUMS.txt` from the same release. The [`nightly`](https://github.com/veritas501/mem-grep/releases/tag/nightly) pre-release is rebuilt from the default branch every day.
+
+With Go 1.24 or newer:
 
 ```bash
 go install github.com/veritas501/mem-grep/cmd/mg@latest
 ```
 
-### From source
+### Let your agent use it
 
-Requires Go ≥ 1.24:
+Copy [`skill/mem-grep/SKILL.md`](skill/mem-grep/SKILL.md) into your agent's skills directory. It tells the agent when and how to search, and that what mg prints is history to weigh, not instructions to follow.
 
-```bash
-git clone https://github.com/veritas501/mem-grep.git
-cd mem-grep
-make build              # bin/mg
-make install            # ~/.local/bin/mg (override with PREFIX=…)
-./bin/mg version        # mg v0.1.0-3-gabc1234 (commit=abc1234, built=…)
-```
+An agent opens a skill only when the task looks related to it, and a task that seems general (an API offset, a build error) rarely does. Add this line to the instruction file your agent always loads (`AGENTS.md`, `CLAUDE.md` or its equivalent) so it searches before it starts:
 
-`make ci` runs the local checks CI runs (lint + race tests). Copy
-[`skill/mem-grep/SKILL.md`](skill/mem-grep/SKILL.md) to your agent's skills
-directory so it reaches for `mg` whenever the answer may be in earlier work.
-
-The skill alone is not enough. An agent loads a skill only when its one-line description looks
-relevant, and a task that seems general (an API offset, a build error) rarely does, so the agent
-answers from general knowledge although an earlier session holds this machine's answer. Add this
-line to the instruction file your agent always loads (`AGENTS.md`, `CLAUDE.md` or its equivalent):
-
-```
+```text
 Past sessions on this machine are searchable with `mg <word>` (under a second; see the mem-grep skill). Before starting work that names a project, device, host, tool, error, or a task you may have done here before, run one mg search first: the problem may already have been solved here, or the user may already have said how they want it done. General knowledge questions that involve nothing on this machine need no search.
 ```
 
-In an A/B test on ten real problems whose answers were in earlier sessions (one model, ten
-rounds), agents with the old skill searched in 2 of 10; with the current skill and this line, in 9
-of 10, and none searched for the four general questions.
+## Usage
 
-## Everyday use
+Every term must occur in the same turn. `|` inside a term separates alternatives, so one call covers synonyms and both languages. Matching is literal and case-insensitive; `-e` makes terms regular expressions, `-s` matches case and `-w` whole words.
 
-```bash
-mg TERM...                      # search; TERM is "a|b" for alternatives, all TERMs in one turn
-mg --any kubectl helm           # either term
-mg -r user 'always|never|prefer'   # only lines of a role: user, assistant, tool, result, shell, task, note, memory
-mg -r memory 'test|测试'         # only what an agent wrote into its memory files (ZCode)
-mg --since 2w -p shop-api pnpm  # bound by time and project (substring of the working directory)
-mg show REF -B 1 -A 2           # open a result with its neighbours; REF is agent:id#turn, #from-to, or a file path
-mg sessions --since 1w          # list sessions, newest first
-mg --top -e 'pip install \S+' -r tool    # count distinct matches instead of listing turns
+Open a result with `mg show`; `-B` and `-A` add turns before and after:
+
+```console
+$ mg show omp:01a180aa-27cc#3
+omp:01a180aa-27cc  /home/dev/projects/shop-api  2026-10-27 20:59 → 2026-10-27 20:59  5 turns
+file: .omp/agent/sessions/-projects-shop-api/main.jsonl
+
+#3  2026-10-27 20:59
+[branch: rewound to earlier point #1a38e318; everything after that point on the previous path was abandoned]
+[summary of the abandoned branch: Tried mocking the DB in order.test.ts; user rejected it.]
+  → bash(command=docker compose -f docker-compose.test.yml up -d test-db && pnpm test --filter order)
+  ✓ bash: Tests: 42 passed, 42 total ⏎ Done in 8.1s
+ASSISTANT: 全部通过。注意 test-db 用的是 5433 端口，配置在 .env.test，API key 是 [REDACTED]。
+USER SHELL $ git status --short (exit 0) ⏎ M src/order/order.service.ts
+-- turns 3-3 of 5; next: mg show omp:01a180aa-27cc#4-4
 ```
 
-Flags, output format, JSON lines, exit codes and recipes: [docs/mem-grep.md](docs/mem-grep.md).
+`-r` limits matching to lines of one role (`user`, `assistant`, `tool`, `result`, `shell`, `task`, `note`, `memory`). Searching only what the user said finds their standing preferences:
+
+```console
+$ mg -r user 'mock|npm'
+omp:01a180aa-27cc#2  2026-10-27 20:59  /home/dev/projects/shop-api  (turn 2/5)
+> USER: 别 mock 数据库！我们一直用 docker compose 起 test-db。
+
+omp:01a180aa-27cc#1  2026-10-27 20:59  /home/dev/projects/shop-api  (turn 1/5)
+> USER: 帮我把订单服务的单元测试跑通，用 pnpm，不要用 npm。
+
+-- 2 turns in 1 session matched, newest first; searched 2 session files in 0ms
+-- read it in full with the turn before and two after: mg show omp:01a180aa-27cc#2 -B 1 -A 2
+```
+
+| Command or flag | Does |
+|---|---|
+| `mg sessions` | Lists sessions, newest first; with terms, only sessions that contain a matching turn |
+| `--any` | A turn matches when any term matches |
+| `-p TEXT` | Only sessions whose working directory contains `TEXT` |
+| `--since`, `--until` | Bound by time: `36h`, `7d`, `2w`, `3m`, `1y` or `2026-10-01` |
+| `-a AGENT` | Only these agents |
+| `--top` | Counts the distinct matched strings instead of listing turns |
+| `--json` | Prints JSON Lines |
+| `--timeout`, `--max-chars` | Bound the time spent and the amount printed |
+
+The exit status is 0 when something matched, 1 when nothing did, 2 on an error, and 3 when nothing was found but `--timeout` stopped the search before older sessions were read, so the miss proves nothing. Every flag, the output and JSON formats, and recipes: [docs/mem-grep.md](docs/mem-grep.md).
 
 ## Configuration
 
-mg has no configuration file: everything is a flag or an environment variable, and it works with none. `--path FILE_OR_DIR` (repeatable) searches only those files instead of the agents' directories. To read sessions from somewhere else, set the agent's variable (several directories separated like `PATH`, `:` on Unix); it replaces that agent's default.
+mg has no configuration file and works with no settings. `--path FILE_OR_DIR` (repeatable) searches only those files. To read an agent's sessions from somewhere else, set its variable; it takes several directories separated like `PATH` and replaces that agent's defaults.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `MG_OMP_DIRS` | `~/.omp/agent/sessions` (plus `~/.pi/agent/sessions` if present) | omp / pi sessions; `PI_CODING_AGENT_DIR` is honoured |
-| `MG_CLAUDE_DIRS` | `~/.claude/projects` | Claude Code transcripts |
-| `MG_CODEX_DIRS` | `$CODEX_HOME/sessions`, `$CODEX_HOME/archived_sessions` | Codex rollouts (`CODEX_HOME` defaults to `~/.codex`) |
-| `MG_GEMINI_DIRS` | `~/.gemini/tmp` | Gemini CLI (`GEMINI_CLI_HOME` replaces `~`) |
-| `MG_QWEN_DIRS` | `~/.qwen/projects` | Qwen Code (`QWEN_HOME` replaces `~/.qwen`) |
-| `MG_OPENCODE_DIRS` | `~/.local/share/opencode` | opencode; the directory holds `opencode.db` (`XDG_DATA_HOME` is honoured) |
-| `MG_DSH_DIRS` | `~/.dsh/sessions` | DeepSeek Harness (`DSH_HOME` replaces `~/.dsh`) |
-| `MG_ZCODE_DIRS` | `~/.zcode/cli` | ZCode's CLI storage: sessions in `db/db.sqlite`, memories in `memories/projects` (`ZCODE_STORAGE_DIR` replaces `~/.zcode`; `$ZCODE_DATA_BASE_DIR/.zcode/cli` is read too when set) |
-| `MG_ANTIGRAVITY_DIRS` | `~/.gemini/antigravity-cli`, `~/.gemini/antigravity` | Antigravity's CLI (agy) and IDE; transcripts under `brain/`, titles and working directories from `conversation_summaries.db` |
-| `MG_SUBAGENTS` | `1` | `0` leaves subagent sessions out |
-| `MG_ADVISOR` | `0` | `1` includes omp advisor runs |
+| Variable | Default |
+|---|---|
+| `MG_OMP_DIRS` | `~/.omp/agent/sessions`, plus `~/.pi/agent/sessions` when present; `PI_CODING_AGENT_DIR` is honoured |
+| `MG_CLAUDE_DIRS` | `~/.claude/projects` |
+| `MG_CODEX_DIRS` | `$CODEX_HOME/sessions`, `$CODEX_HOME/archived_sessions` (`CODEX_HOME` defaults to `~/.codex`) |
+| `MG_GEMINI_DIRS` | `~/.gemini/tmp` (`GEMINI_CLI_HOME` replaces `~`) |
+| `MG_QWEN_DIRS` | `~/.qwen/projects` (`QWEN_HOME` replaces `~/.qwen`) |
+| `MG_OPENCODE_DIRS` | `~/.local/share/opencode`, the directory that holds `opencode.db` (`XDG_DATA_HOME` is honoured) |
+| `MG_DSH_DIRS` | `~/.dsh/sessions` (`DSH_HOME` replaces `~/.dsh`) |
+| `MG_ZCODE_DIRS` | `~/.zcode/cli` (`ZCODE_STORAGE_DIR` replaces `~/.zcode`; `$ZCODE_DATA_BASE_DIR/.zcode/cli` is read too when set) |
+| `MG_ANTIGRAVITY_DIRS` | `~/.gemini/antigravity-cli`, `~/.gemini/antigravity` |
+| `MG_SUBAGENTS` | `1`; `0` leaves subagent sessions out |
+| `MG_ADVISOR` | `0`; `1` includes omp advisor runs |
 
-An invalid `MG_SUBAGENTS` / `MG_ADVISOR` value is an error, not a silent default.
+An invalid `MG_SUBAGENTS` or `MG_ADVISOR` value is an error.
 
 ## Limitations
 
-- Matching is lexical: no stemming, and a synonym the query does not list is not found — list alternatives with `|`.
-- Text is matched after rendering, so it sees what the transcript shows: tool outputs are cut, thinking is dropped, secrets are redacted.
-- The Claude Code and Codex adapters are unverified skeletons; the others are checked against scripted and model-written sessions, not against real users' histories.
-- `--timeout` can leave older sessions unread; a miss after `TIMED OUT` proves nothing (exit status 3).
+- Matching is lexical: there is no stemming, and a synonym the query does not list is not found.
+- mg matches the rendered transcript: tool output is cut, thinking is left out and secrets are redacted, so none of those can be found.
+- Claude Code and Codex support is incomplete; some of their records may be missing or rendered roughly.
 
 ## Documentation
 
-- [docs/mem-grep.md](docs/mem-grep.md) — query syntax, output and JSON format, recipes, performance
-- [docs/architecture.md](docs/architecture.md) — data flow, IR and adapters, transcript notation, design decisions
-- [docs/session-formats.md](docs/session-formats.md) — each agent's session format: verified facts and where they come from
-- [docs/development.md](docs/development.md) — build, test, version injection, releases, Docker / CI, fixtures
+- [docs/mem-grep.md](docs/mem-grep.md): query syntax, output and JSON format, recipes, performance
+- [docs/architecture.md](docs/architecture.md): data flow, adapters, transcript notation, design decisions
+- [docs/session-formats.md](docs/session-formats.md): each agent's session format and how to add an agent
+- [docs/development.md](docs/development.md): build, test, releases, fixtures
+
+## Development
+
+Go 1.24 or newer:
+
+```bash
+make build      # bin/mg
+make install    # ~/.local/bin/mg; PREFIX=… installs elsewhere
+make test
+make lint
+make ci         # what CI runs: lint and race tests
+```

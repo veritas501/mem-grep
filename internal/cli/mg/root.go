@@ -26,9 +26,10 @@ import (
 	"github.com/veritas501/mem-grep/internal/version"
 )
 
-const long = `mg (mem-grep) searches past coding-agent sessions (omp, Claude Code, Codex) like rg searches
-files: no index, no model, no network. Each result is one turn — a user message and everything
-the agent did in response — with a reference to expand it.
+const long = `mg (mem-grep) searches past coding-agent sessions (omp, Claude Code, Codex, Gemini CLI,
+Qwen Code, opencode, DeepSeek Harness, ZCode, Antigravity) like rg searches files: no index, no
+model, no network. Each result is one turn — a user message and everything the agent did in
+response — with a reference to expand it.
 
 Terms:
   Every TERM must occur in the same turn. Inside a term, | separates alternatives, so one call
