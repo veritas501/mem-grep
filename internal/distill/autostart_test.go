@@ -38,7 +38,7 @@ func TestAutostart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("MG_OMP_DIRS", "/somewhere/fixtures")
-	t.Setenv("MG_HOME", home)
+	t.Setenv("MG_HOME", "some/relative/place") // the daemon gets the home that was looked at, in full
 	Autostart(home)
 	if len(started) != 1 {
 		t.Fatalf("a home with settings: %d daemons started", len(started))
@@ -81,10 +81,16 @@ func TestAutostart(t *testing.T) {
 		t.Fatal(err)
 	}
 	Autostart(home)
+	// a home that wants no daemon costs the next searches no reading of settings either
+	if _, err := os.Stat(filepath.Join(home, "daemon.try")); err != nil {
+		t.Fatal("no stamp for a home whose daemon is switched off")
+	}
+	again()
 	if err := os.WriteFile(SettingsPath(home), []byte("[distill]\nmodle = \"typo\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	Autostart(home) // settings that cannot be read start nothing
+	again()
 	if err := os.WriteFile(SettingsPath(home), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -93,6 +99,7 @@ func TestAutostart(t *testing.T) {
 	if len(started) != 2 {
 		t.Fatalf("started although switched off: %d", len(started))
 	}
+	again()
 	executable = func() (string, error) { return "/usr/local/bin/mg", nil }
 	Autostart(home)
 	if len(started) != 3 {

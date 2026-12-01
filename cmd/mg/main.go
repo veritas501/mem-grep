@@ -7,6 +7,7 @@ package main
 import (
 	"os"
 	"runtime/debug"
+	"strings"
 
 	"github.com/veritas501/mem-grep/internal/cli/mem"
 	"github.com/veritas501/mem-grep/internal/cli/mg"
@@ -35,5 +36,17 @@ func main() {
 		// Two stats when there is nothing to do; never an error, never a wait.
 		distill.Autostart(config.Home())
 	}
-	os.Exit(mg.Execute(args, mem.NewCommand()))
+	memory := mem.NewCommand()
+	if len(args) >= 2 && args[0] == "mem" && !strings.HasPrefix(args[1], "-") {
+		// "mg mem leak" was a search for two terms before there were memory commands, and stays
+		// one: only what names a memory command is one.
+		known := args[1] == "help"
+		for _, c := range memory.Commands() {
+			known = known || c.Name() == args[1] || c.HasAlias(args[1])
+		}
+		if !known {
+			args = append([]string{"search"}, args...)
+		}
+	}
+	os.Exit(mg.Execute(args, memory))
 }

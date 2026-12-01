@@ -91,7 +91,11 @@ func NewCommand() *cobra.Command {
 			a.out = cmd.OutOrStdout()
 			a.store = distill.Store{Home: config.Home()}
 			// the keys the settings name: a daemon has no shell profile to get them from
-			return distill.LoadEnv(a.store.Home)
+			err := distill.LoadEnv(a.store.Home)
+			if hook, _ := cmd.Flags().GetBool("hook"); hook {
+				return nil // a hook says nothing whatever goes wrong; recall needs no key
+			}
+			return err
 		},
 	}
 	root.AddCommand(runCmd(a), daemonCmd(a), statusCmd(a), recallCmd(a), pendingCmd(a), readCmd(a), markCmd(a), addCmd(a), reviewCmd(a), acceptCmd(a), rejectCmd(a), listCmd(a), rmCmd(a))

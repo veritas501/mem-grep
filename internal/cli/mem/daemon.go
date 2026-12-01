@@ -60,6 +60,12 @@ func (a *app) daemonPass(ctx context.Context, log logger) {
 		return // a command is writing; the next pass will do
 	}
 	defer lock.Release()
+	// What a command recorded while the sessions were being found (a foreground pass and its
+	// calls) must be counted and must not be written over: the state is read under the lock.
+	state = distill.LoadState(a.store.Home)
+	if budget = set.Distill.MaxCallsPerHour - state.CallsSince(now.Add(-time.Hour)); set.Distill.MaxCallsPerHour > 0 && budget <= 0 {
+		return
+	}
 	opt := distill.PassOptions{Options: distill.Options{Idle: time.Duration(set.Distill.Idle), Now: now}, Distill: a.distiller(set),
 		Decide: distill.HTTPDecider(set.Decide), Logf: log.printf, Tick: lock.Refresh}
 	if set.Distill.MaxCallsPerHour > 0 {
@@ -115,8 +121,21 @@ mg starts this by itself (docs/mem-distill.md, The daemon); mg --daemon is the s
 			log := logger{path: filepath.Join(a.store.Home, "daemon.log")}
 			log.printf("daemon started (pid %d, a pass every %s)", os.Getpid(), interval)
 			a.printf("-- daemon running; log: %s\n", log.path)
-			alive := time.NewTicker(time.Minute)
-			defer alive.Stop()
+			// The guard is kept fresh from the side: a pass can take longer than the half hour
+			// after which a lock nobody refreshed counts as abandoned, and a daemon whose guard
+			// looked abandoned would get a second daemon beside it.
+			go func() {
+				alive := time.NewTicker(time.Minute)
+				defer alive.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-alive.C:
+						guard.Refresh()
+					}
+				}
+			}()
 			next := time.NewTimer(0)
 			defer next.Stop()
 			for n := 0; ; {
@@ -124,11 +143,8 @@ mg starts this by itself (docs/mem-distill.md, The daemon); mg --daemon is the s
 				case <-ctx.Done():
 					log.printf("daemon stopped")
 					return nil
-				case <-alive.C:
-					guard.Refresh()
 				case <-next.C:
 					a.daemonPass(ctx, log)
-					guard.Refresh()
 					if n++; passes > 0 && n >= passes {
 						log.printf("daemon stopped")
 						return nil

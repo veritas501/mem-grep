@@ -386,6 +386,10 @@ func TestEnvFile(t *testing.T) {
 	if out, code = run(t, "", "status"); code != 2 || !strings.Contains(out, "env:1: want NAME=value") {
 		t.Fatalf("a bad env file: exit %d\n%s", code, out)
 	}
+	// a hook never gets in the way of a session, whatever is wrong with the home
+	if out, code = run(t, `{"cwd":"/home/dev/projects/shop-api"}`, "recall", "--hook"); code != 0 || out != "" {
+		t.Fatalf("the hook with a bad env file: exit %d\n%q", code, out)
+	}
 }
 
 // The daemon runs passes on its own, keeps within its hourly budget and reports where it stands.

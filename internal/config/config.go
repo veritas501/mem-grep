@@ -96,6 +96,10 @@ func defaultZCodeDirs() []string {
 // (~/.local/share/mem-grep). Distilling writes there (memories, ledger, its settings); a search only reads memories.
 func Home() string {
 	if d := strings.TrimSpace(os.Getenv("MG_HOME")); d != "" {
+		// absolute: the daemon mg starts runs in another directory and must mean the same home
+		if abs, err := filepath.Abs(d); err == nil {
+			return abs
+		}
 		return filepath.Clean(d)
 	}
 	data := os.Getenv("XDG_DATA_HOME")

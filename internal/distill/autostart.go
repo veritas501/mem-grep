@@ -35,6 +35,10 @@ func Autostart(home string) {
 	if st, err := os.Stat(stamp); err == nil && time.Since(st.ModTime()) < retryAfter {
 		return
 	}
+	// From here on there is work (the settings are read); the stamp is written first, so that a
+	// home whose daemon is switched off or whose settings cannot be read costs the next searches
+	// two stats as well, and a change to the settings takes effect within the minute.
+	_ = os.WriteFile(stamp, nil, 0o600)
 	exe, err := executable()
 	if err != nil || strings.Contains(filepath.ToSlash(exe), "/go-build") {
 		return // "go run" built it in a temporary place: nothing a daemon should run from
@@ -43,13 +47,17 @@ func Autostart(home string) {
 	if err != nil || !set.Daemon.Autostart {
 		return // mg mem status reports settings that cannot be read
 	}
-	_ = os.WriteFile(stamp, nil, 0o600)
 	// Which sessions the daemon reads must not depend on the shell that happened to start it:
 	// a search with the session directories redirected for one command (MG_OMP_DIRS=… mg …)
 	// would leave a daemon distilling those for good. Lasting redirections go into $MG_HOME/env.
-	var env []string
+	// The home is handed on as the full path of the one looked at here: the daemon runs in
+	// another directory, where a relative MG_HOME would name another place.
+	if abs, err := filepath.Abs(home); err == nil {
+		home = abs
+	}
+	env := []string{"MG_HOME=" + home}
 	for _, kv := range os.Environ() {
-		if name, _, _ := strings.Cut(kv, "="); !strings.HasPrefix(name, "MG_") || name == "MG_HOME" {
+		if name, _, _ := strings.Cut(kv, "="); !strings.HasPrefix(name, "MG_") {
 			env = append(env, kv)
 		}
 	}

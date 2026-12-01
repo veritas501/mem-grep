@@ -1,6 +1,8 @@
 package distill
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -22,8 +24,9 @@ const staleAfter = 30 * time.Minute
 // ErrLocked means another mg holds the lock.
 var ErrLocked = errors.New("another mg is writing (the daemon, or a pass in progress)")
 
-// Lock is a held lock.
-type Lock struct{ path string }
+// Lock is a held lock. token is what this process wrote into the file: a holder whose lock was
+// taken over (it went unrefreshed for staleAfter) must not refresh or remove the new owner's.
+type Lock struct{ path, token string }
 
 // Acquire takes the write lock of a mem-grep home, waiting up to wait for a holder to finish.
 func Acquire(home string, wait time.Duration) (*Lock, error) { return acquire(home, "lock", wait) }
@@ -79,7 +82,7 @@ var ownNS = func() string {
 // is being written).
 func owner(path string) (pid int, ns string) {
 	data, _ := os.ReadFile(path)
-	lines := strings.SplitN(strings.TrimSpace(string(data)), "\n", 2)
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
 	pid, _ = strconv.Atoi(strings.TrimSpace(lines[0]))
 	if len(lines) > 1 {
 		ns = strings.TrimSpace(lines[1])
@@ -110,20 +113,23 @@ func acquire(home, name string, wait time.Duration) (*Lock, error) {
 		return nil, err
 	}
 	path := filepath.Join(home, name)
+	var nonce [8]byte
+	_, _ = rand.Read(nonce[:])
+	// pid, namespace, and a third line that makes this holding unlike any other of the same pid
+	token := strconv.Itoa(os.Getpid()) + "\n" + ownNS + "\n" + hex.EncodeToString(nonce[:]) + "\n"
 	deadline := time.Now().Add(wait)
 	for {
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
-			_, _ = f.WriteString(strconv.Itoa(os.Getpid()) + "\n" + ownNS + "\n")
+			_, _ = f.WriteString(token)
 			_ = f.Close()
-			return &Lock{path: path}, nil
+			return &Lock{path: path, token: token}, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return nil, err
 		}
-		if st, serr := os.Stat(path); serr == nil && (time.Since(st.ModTime()) > staleAfter || !alive(owner(path))) {
-			_ = os.Remove(path) // the holder is gone; try again at once
-			continue
+		if abandoned(path) && takeOver(path, token) {
+			return &Lock{path: path, token: token}, nil
 		}
 		if time.Now().After(deadline) {
 			pid, _ := owner(path)
@@ -133,11 +139,61 @@ func acquire(home, name string, wait time.Duration) (*Lock, error) {
 	}
 }
 
-// Refresh tells waiting processes the holder is alive; a long pass calls it between sessions.
-func (l *Lock) Refresh() {
-	now := time.Now()
-	_ = os.Chtimes(l.path, now, now)
+// abandoned reports whether a lock file may be taken over: nobody refreshed it for staleAfter,
+// or its holder is known to be gone.
+func abandoned(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && (time.Since(st.ModTime()) > staleAfter || !alive(owner(path)))
 }
 
-// Release gives the lock up.
-func (l *Lock) Release() { _ = os.Remove(l.path) }
+// takeOver replaces an abandoned lock by one that holds token, in one step: the new file is
+// renamed over the old one, so there is no moment without a lock, and of several processes that
+// found the same lock abandoned only one gets it. A gate file, held for the length of the check
+// and the rename, keeps them apart; a gate left behind by a process that died is ignored after
+// ten seconds.
+func takeOver(path, token string) bool {
+	gate := path + ".takeover"
+	f, err := os.OpenFile(gate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if st, serr := os.Stat(gate); serr == nil && time.Since(st.ModTime()) > 10*time.Second {
+			_ = os.Remove(gate)
+		}
+		return false
+	}
+	_ = f.Close()
+	defer os.Remove(gate)
+	if !abandoned(path) {
+		return false // another process took it over, or the holder came back
+	}
+	fresh := path + ".new"
+	if err := os.WriteFile(fresh, []byte(token), 0o600); err != nil {
+		return false
+	}
+	if err := os.Rename(fresh, path); err != nil {
+		_ = os.Remove(fresh)
+		return false
+	}
+	return true
+}
+
+// held reports whether the lock file is still the one this process wrote.
+func (l *Lock) held() bool {
+	data, err := os.ReadFile(l.path)
+	return err == nil && string(data) == l.token
+}
+
+// Refresh tells waiting processes the holder is alive; a long pass calls it before every call
+// to a model.
+func (l *Lock) Refresh() {
+	if l.held() {
+		now := time.Now()
+		_ = os.Chtimes(l.path, now, now)
+	}
+}
+
+// Release gives the lock up. A lock that was taken over meanwhile is the new owner's: it stays.
+func (l *Lock) Release() {
+	if l.held() {
+		_ = os.Remove(l.path)
+	}
+}

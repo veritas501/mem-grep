@@ -157,6 +157,22 @@ def stop_daemon(home: Path, console: Console) -> bool:
             "(it finds the lock held and waits), but stop it where it runs if you can."
         )
         return False
+    # A lock left by a daemon that died without releasing it still holds its pid, which may by
+    # now belong to something else: signal only what is the daemon. mg itself goes by the
+    # lock's age (nobody refreshed it for half an hour: no daemon), and so does this.
+    try:
+        if time.time() - lock.stat().st_mtime > 30 * 60:
+            return True
+        command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        if Path("/proc").is_dir() and not (
+            b"--daemon" in command or command[1:3] == [b"mem", b"daemon"]
+        ):
+            return True
+    except FileNotFoundError:
+        if Path("/proc").is_dir():
+            return True  # no such process
+    except OSError:
+        return True
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:

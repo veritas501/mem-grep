@@ -71,3 +71,71 @@ func TestLockAcrossNamespaces(t *testing.T) {
 		t.Fatalf("lock holds %d %q", pid, ns)
 	}
 }
+
+// A holder whose lock was taken over (it went unrefreshed too long) leaves the new owner's lock
+// alone, and of several processes that find a lock abandoned one gets it.
+func TestLockTakeover(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "lock")
+	first, err := Acquire(home, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Acquire(home, 0); !errors.Is(err, ErrLocked) {
+		t.Fatalf("a held lock was given out again: %v", err)
+	}
+	// nobody refreshed it for long: the next one takes it over
+	long := time.Now().Add(-staleAfter - time.Minute)
+	if err := os.Chtimes(path, long, long); err != nil {
+		t.Fatal(err)
+	}
+	const contenders = 8
+	got := make(chan *Lock, contenders)
+	for i := 0; i < contenders; i++ {
+		go func() {
+			l, _ := Acquire(home, 0)
+			got <- l
+		}()
+	}
+	var second *Lock
+	for i := 0; i < contenders; i++ {
+		if l := <-got; l != nil {
+			if second != nil {
+				t.Fatal("two contenders hold the same lock")
+			}
+			second = l
+		}
+	}
+	if second == nil {
+		t.Fatal("nobody took the abandoned lock over")
+	}
+	// the first holder finishes at last: it must not touch what is no longer its own
+	before, _ := os.Stat(path)
+	first.Refresh()
+	first.Release()
+	after, err := os.Stat(path)
+	if err != nil || !after.ModTime().Equal(before.ModTime()) || !second.held() {
+		t.Fatalf("the old holder touched the new owner's lock: %v", err)
+	}
+	if _, err := Acquire(home, 0); !errors.Is(err, ErrLocked) {
+		t.Fatalf("the lock was free although its new owner holds it: %v", err)
+	}
+	second.Release()
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("the owner could not release its lock")
+	}
+	// a gate left by a process that died does not block for ever
+	if err := os.WriteFile(path, []byte("2147483646\n"+ownNS+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".takeover", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Minute)
+	_ = os.Chtimes(path+".takeover", old, old)
+	l, err := Acquire(home, time.Second)
+	if err != nil {
+		t.Fatalf("a stale gate blocked the takeover: %v", err)
+	}
+	l.Release()
+}

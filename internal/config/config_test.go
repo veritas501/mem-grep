@@ -154,3 +154,15 @@ func TestSessionDirsAreNotDuplicated(t *testing.T) {
 		t.Errorf("omp roots from MG_OMP_DIRS: %v, want /a and the pi sessions only", got)
 	}
 }
+
+// A relative MG_HOME names the same directory for the daemon mg starts, which runs elsewhere.
+func TestHomeIsAbsolute(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("MG_HOME", ".mg")
+	want, _ := filepath.EvalSymlinks(dir)
+	got, _ := filepath.EvalSymlinks(filepath.Dir(Home()))
+	if !filepath.IsAbs(Home()) || filepath.Base(Home()) != ".mg" || got != want {
+		t.Fatalf("Home() = %q, want %q", Home(), filepath.Join(dir, ".mg"))
+	}
+}

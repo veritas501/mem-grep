@@ -333,6 +333,15 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
+	if inner := opt.Decide; inner != nil && opt.Tick != nil {
+		// One candidate can cost several questions (its scope, then one for every forty memories
+		// it is compared with), each of them minutes when the model is slow: the lock is
+		// refreshed before every one, not once a candidate.
+		opt.Decide = func(ctx context.Context, state any, questions map[string]Question) (map[string]Answer, error) {
+			opt.Tick()
+			return inner(ctx, state, questions)
+		}
+	}
 	l, err := LoadLedger(store.Home)
 	if err != nil {
 		return rep, err
