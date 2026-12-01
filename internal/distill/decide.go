@@ -249,9 +249,8 @@ func findTwin(ctx context.Context, decide Decider, m Memory, known []Memory, thr
 		return twin{}, false, nil
 	}
 	// in scope first: when a list is cut into several questions, a duplicate beats a promotion
-	sort.SliceStable(others, func(i, j int) bool {
-		return (others[i].Project == m.Project || others[i].Project == "") && !(others[j].Project == m.Project || others[j].Project == "")
-	})
+	inScope := func(k Memory) bool { return k.Project == m.Project || k.Project == "" }
+	sort.SliceStable(others, func(i, j int) bool { return inScope(others[i]) && !inScope(others[j]) })
 	i, p, err := sameAs(ctx, decide, m, others)
 	if err != nil || i < 0 {
 		return twin{}, false, err

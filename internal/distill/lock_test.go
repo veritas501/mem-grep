@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -11,6 +12,9 @@ import (
 // A lock is judged by its holder's process id only inside the holder's pid namespace: seen from
 // a sandbox or a container the same pid names nothing, and the lock must hold all the same.
 func TestLockAcrossNamespaces(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no pid namespaces, and a holder's process cannot be probed: every holder counts as alive")
+	}
 	old := ownNS
 	ownNS = "pid:[777]"
 	t.Cleanup(func() { ownNS = old })
@@ -126,6 +130,9 @@ func TestLockTakeover(t *testing.T) {
 	}
 	// a gate left by a process that died does not block for ever
 	if err := os.WriteFile(path, []byte("2147483646\n"+ownNS+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, long, long); err != nil { // abandoned by its age, on every system
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path+".takeover", nil, 0o600); err != nil {

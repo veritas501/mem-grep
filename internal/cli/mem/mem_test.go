@@ -727,7 +727,7 @@ func TestRecall(t *testing.T) {
 		}
 	}
 	// the user's rules come before facts, and what nobody vouched for comes last
-	if i, j, k := strings.Index(out, "use pnpm"), strings.Index(out, "how the shop is deployed"), strings.Index(out, "still-live"); !(i < j && j < k) {
+	if i, j, k := strings.Index(out, "use pnpm"), strings.Index(out, "how the shop is deployed"), strings.Index(out, "still-live"); i >= j || j >= k {
 		t.Fatalf("order:\n%s", out)
 	}
 	if out, code = run(t, "", "recall", "--cwd", "/home/dev/projects/billing"); code != 0 || !strings.Contains(out, "billing service") || strings.Contains(out, "pnpm") || !strings.Contains(out, "writes in Chinese") {

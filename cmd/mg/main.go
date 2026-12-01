@@ -23,7 +23,10 @@ func main() {
 		args = append([]string{"mem", "daemon"}, args[1:]...)
 		daemon = true
 	}
-	if !daemon && !(len(args) >= 2 && args[0] == "mem" && args[1] == "daemon") {
+	if len(args) >= 2 && args[0] == "mem" && args[1] == "daemon" {
+		daemon = true
+	}
+	if !daemon {
 		// A search decodes a lot of short-lived JSON. Collect garbage less often (about half
 		// the time of a full scan otherwise goes to the collector), with a soft cap so memory
 		// stays bounded. GOGC / GOMEMLIMIT in the environment still win.

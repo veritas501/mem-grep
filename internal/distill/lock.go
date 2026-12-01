@@ -161,7 +161,7 @@ func takeOver(path, token string) bool {
 		return false
 	}
 	_ = f.Close()
-	defer os.Remove(gate)
+	defer func() { _ = os.Remove(gate) }()
 	if !abandoned(path) {
 		return false // another process took it over, or the holder came back
 	}
