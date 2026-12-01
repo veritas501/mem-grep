@@ -84,9 +84,11 @@ func NewRoot() *cobra.Command {
 		Version:       version.Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
 			a.out = cmd.OutOrStdout()
 			a.store = distill.Store{Home: config.Home()}
+			// the keys the settings name: a daemon has no shell profile to get them from
+			return distill.LoadEnv(a.store.Home)
 		},
 	}
 	root.SetVersionTemplate(version.String("mgd") + "\n")

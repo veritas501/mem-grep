@@ -174,6 +174,15 @@ func statusCmd(a *app) *cobra.Command {
 			}
 			a.printf("calls      %d in the last hour (limit %d)\n", state.CallsSince(now.Add(-time.Hour)), set.Distill.MaxCallsPerHour)
 
+			switch d := set.Decide; {
+			case !d.Configured():
+				a.printf("decide     not configured: nothing is verified, duplicates are not found ([decide] in config.toml)\n")
+			case d.APIKey == "" && d.APIKeyEnv != "" && os.Getenv(d.APIKeyEnv) == "":
+				a.printf("decide     %s, but $%s is not set: put it into %s\n", d.URL, d.APIKeyEnv, filepath.Join(a.store.Home, "env"))
+			default:
+				a.printf("decide     %s (an answer counts from %.2f on)\n", d.URL, d.Threshold)
+			}
+
 			l, err := distill.LoadLedger(a.store.Home)
 			if err != nil {
 				return err
@@ -243,6 +252,7 @@ func unitPath() (string, error) {
 
 // unit is the service file. The daemon starts pi, so it gets the PATH of the shell that
 // installed it: a user service would otherwise not find a pi installed under the home directory.
+// Keys do not go into the unit: mgd reads them from $MG_HOME/env itself (distill.LoadEnv).
 func unit(exe string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Unit]\nDescription=mgd: distil memories out of coding-agent sessions\n\n[Service]\nExecStart=%s daemon\nRestart=on-failure\nRestartSec=30\nNice=10\n", exe)

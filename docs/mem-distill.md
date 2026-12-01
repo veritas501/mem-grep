@@ -112,6 +112,17 @@ The default threshold comes from pplx-decider-v1.3 (27B, 4-bit) on a small hand-
 
 Decisions are not counted against `max_calls_per_hour`; that budget is for the distiller.
 
+### Keys
+
+A key can be written into `config.toml` (`api_key`) or kept out of it: `api_key_env` names a variable, and the distiller's `pi/models.json` may name one too. mgd reads `$MG_HOME/env` at start, lines of `NAME=value`, and sets the variables the environment does not have yet, so a daemon started by systemd or cron, which has no shell profile, finds them:
+
+```sh
+# ~/.local/share/mem-grep/env   (chmod 600)
+MLX_API_KEY=…
+```
+
+`mgd status` says when the variable `[decide]` names is not set.
+
 ## The daemon
 
 ```bash
@@ -130,7 +141,7 @@ memories   2: 1 on probation (0 expire within a week), 0 expired
 -- settings: ~/.local/share/mem-grep/config.toml; log: ~/.local/share/mem-grep/mgd.log
 ```
 
-One daemon runs per home. It holds the write lock only during a pass, so the other commands keep working, and it logs what it does to `$MG_HOME/mgd.log`. The service file carries the `PATH` of the shell that installed it, because the daemon has to find `pi`.
+One daemon runs per home. It holds the write lock only during a pass, so the other commands keep working, and it logs what it does to `$MG_HOME/mgd.log`. The service file carries the `PATH` of the shell that installed it, because the daemon has to find `pi`. Keys come from `$MG_HOME/env` (see Keys).
 
 ## Recall
 
@@ -232,4 +243,4 @@ With a remote model as the distiller, redacted excerpts of sessions leave the ma
 
 ## State
 
-Everything is in `$MG_HOME`: `config.toml`, `ledger.json` (session → turns read, failures), `memories/`, `state.json` (the last pass and the hour's calls), `mgd.log`, `lock` and `daemon.lock`, and `pi/` (the distiller's agent directory). Deleting `ledger.json` makes the next pass a first pass again. Memory files are plain text and can be edited or removed by hand.
+Everything is in `$MG_HOME`: `config.toml`, `env` (keys, optional), `ledger.json` (session → turns read, failures), `memories/`, `state.json` (the last pass and the hour's calls), `mgd.log`, `lock` and `daemon.lock`, and `pi/` (the distiller's agent directory). Deleting `ledger.json` makes the next pass a first pass again. Memory files are plain text and can be edited or removed by hand.

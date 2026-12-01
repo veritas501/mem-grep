@@ -78,6 +78,42 @@ func (e Endpoint) Key() string {
 	return ""
 }
 
+// LoadEnv reads $MG_HOME/env, lines of NAME=value, into the environment of this process: the keys
+// the settings name (api_key_env) and the distiller's models need. A daemon started by systemd or
+// cron has no shell profile to get them from. A variable that is already set keeps its value; a
+// missing file is not an error. Keep the file private (chmod 600).
+func LoadEnv(home string) error {
+	path := filepath.Join(home, "env")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for i, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "export "))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, value, ok := strings.Cut(line, "=")
+		name = strings.TrimSpace(name)
+		if !ok || name == "" || strings.ContainsAny(name, " \t") {
+			return fmt.Errorf("%s:%d: want NAME=value", path, i+1)
+		}
+		value = strings.TrimSpace(value)
+		if n := len(value); n >= 2 && (value[0] == '"' || value[0] == '\'') && value[n-1] == value[0] {
+			value = value[1 : n-1]
+		}
+		if _, set := os.LookupEnv(name); !set {
+			if err := os.Setenv(name, value); err != nil {
+				return fmt.Errorf("%s:%d: %w", path, i+1, err)
+			}
+		}
+	}
+	return nil
+}
+
 // Duration is a time.Duration written as text ("10m", "720h").
 type Duration time.Duration
 

@@ -302,6 +302,44 @@ func TestLockAndSettings(t *testing.T) {
 	}
 }
 
+// The keys the settings name come from $MG_HOME/env when the environment does not have them.
+func TestEnvFile(t *testing.T) {
+	_, home := world(t)
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := "[decide]\nurl = \"http://127.0.0.1:1/v1/systemone\"\napi_key_env = \"MGD_TEST_ENV_FILE_KEY\"\n"
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Unsetenv("MGD_TEST_ENV_FILE_KEY") })
+	out, code := run(t, "", "status")
+	if code != 0 || !strings.Contains(out, "decide     http://127.0.0.1:1/v1/systemone, but $MGD_TEST_ENV_FILE_KEY is not set: put it into "+filepath.Join(home, "env")) {
+		t.Fatalf("status without the key: exit %d\n%s", code, out)
+	}
+	env := "# keys for mgd\n\nexport MGD_TEST_ENV_FILE_KEY=\"secret-1\"\n"
+	if err := os.WriteFile(filepath.Join(home, "env"), []byte(env), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code = run(t, "", "status"); code != 0 || !strings.Contains(out, "decide     http://127.0.0.1:1/v1/systemone (an answer counts from 0.90 on)") ||
+		os.Getenv("MGD_TEST_ENV_FILE_KEY") != "secret-1" || strings.Contains(out, "secret-1") {
+		t.Fatalf("status with the env file: exit %d\n%s", code, out)
+	}
+	// what the environment already has is not replaced
+	if err := os.WriteFile(filepath.Join(home, "env"), []byte("MGD_TEST_ENV_FILE_KEY=other\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, code = run(t, "", "status"); code != 0 || os.Getenv("MGD_TEST_ENV_FILE_KEY") != "secret-1" {
+		t.Fatalf("the env file replaced a variable that was set: exit %d", code)
+	}
+	if err := os.WriteFile(filepath.Join(home, "env"), []byte("not a setting\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code = run(t, "", "status"); code != 2 || !strings.Contains(out, "env:1: want NAME=value") {
+		t.Fatalf("a bad env file: exit %d\n%s", code, out)
+	}
+}
+
 // The daemon runs passes on its own, keeps within its hourly budget and reports where it stands.
 func TestDaemonAndStatus(t *testing.T) {
 	_, home := world(t)
