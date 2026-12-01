@@ -101,7 +101,7 @@ mgd review                      # memories on probation; then: mgd accept ID… 
 mg -r memory pnpm               # memories are found by mg like any other session
 ```
 
-Unlike `mg`, mgd has state, settings (`$MG_HOME/config.toml`) and uses models: the distiller it starts, and optionally an embedding and a rerank endpoint. Setup and details: [docs/mem-distill.md](docs/mem-distill.md).
+Unlike `mg`, mgd has state, settings (`$MG_HOME/config.toml`) and uses models: the distiller it starts, and optionally a decision model (a classifier that tells whether a later session confirms a memory, and whether two memories say the same). Setup and details: [docs/mem-distill.md](docs/mem-distill.md).
 
 ## Configuration
 

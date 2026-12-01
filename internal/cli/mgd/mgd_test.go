@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/veritas501/mem-grep/internal/cli/mg"
+	"github.com/veritas501/mem-grep/internal/distill"
 	"github.com/veritas501/mem-grep/internal/testutil"
 )
 
@@ -59,10 +60,6 @@ const ref = "omp:01a180aa-27cc"
 func TestMain(m *testing.M) {
 	if path := os.Getenv("MGD_TEST_ANSWER"); path != "" && os.Getenv("MGD_TEST_ROLE") == "distiller" {
 		prompt, _ := io.ReadAll(os.Stdin)
-		// asked for verdicts on memories, it answers with the verdicts file instead
-		if v := os.Getenv("MGD_TEST_VERDICTS"); v != "" && strings.Contains(string(prompt), "one JSON array of verdicts") {
-			path = v
-		}
 		_ = os.WriteFile(path+".prompt", prompt, 0o600)
 		answer, _ := os.ReadFile(path)
 		if strings.HasPrefix(string(answer), "FAIL") {
@@ -325,7 +322,7 @@ func TestDaemonAndStatus(t *testing.T) {
 		t.Fatalf("daemon: exit %d\n%s", code, out)
 	}
 	log, _ := os.ReadFile(filepath.Join(home, "mgd.log"))
-	for _, want := range []string{"daemon started", "-test-database  [feedback]", "pass: 1 sessions, 0 without a signal, 1 distiller calls, 4 memories written, 3 dropped, 0 failed", "daemon stopped"} {
+	for _, want := range []string{"daemon started", "-test-database  [feedback]", "pass: 1 sessions, 0 without a signal, 1 distiller calls, 0 decisions, 4 memories written, 3 dropped, 0 failed", "daemon stopped"} {
 		if !strings.Contains(string(log), want) {
 			t.Fatalf("log lacks %q:\n%s", want, log)
 		}
@@ -373,48 +370,92 @@ func TestDaemonAndStatus(t *testing.T) {
 	}
 }
 
-// embedServer stands in for an embeddings endpoint: a text's vector says which of a few subjects
-// it is about, so texts on the same subject are close and others are not.
-func embedServer(t *testing.T, home string) *int {
+// decideServer stands in for the decision model and adds it to the home's settings. It answers
+// by rules a test can read: a new note says the same as the listed memory that is about the same
+// of a few subjects; a note holds everywhere when it is about Chinese or docker; a note
+// matters for a task when it holds the task's text; a verdict comes from the verdicts table
+// (fact substring, line substring, verdict, probability). It returns the requests it got.
+func decideServer(t *testing.T, home string, verdicts ...[4]string) *[]string {
 	t.Helper()
-	calls := 0
+	distill.RetryWait = time.Millisecond
+	var asked []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Model string   `json:"model"`
-			Input []string `json:"input"`
+			State     map[string]string `json:"state"`
+			Questions map[string]struct {
+				Type         string            `json:"type"`
+				Instructions string            `json:"instructions"`
+				Criteria     map[string]string `json:"criteria"`
+			} `json:"questions"`
 		}
-		if r.Header.Get("Authorization") != "Bearer test-key" || json.NewDecoder(r.Body).Decode(&req) != nil || req.Model != "embed-1" {
+		body, _ := io.ReadAll(r.Body)
+		if r.Header.Get("Authorization") != "Bearer test-key" || json.Unmarshal(body, &req) != nil || len(req.Questions) == 0 {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		calls++
-		type item struct {
-			Index     int       `json:"index"`
-			Embedding []float32 `json:"embedding"`
-		}
-		var data []item
-		for i, text := range req.Input {
-			vec := []float32{0.05, 0, 0, 0, 0}
-			for k, subject := range []string{"mock", "5433", "Chinese", "abandoned"} {
-				if strings.Contains(text, subject) {
-					vec[k+1] = 1
+		asked = append(asked, string(body))
+		answers := map[string]any{}
+		for key, q := range req.Questions {
+			probs := map[string]float64{}
+			pick := func(option string, p float64) {
+				for o := range q.Criteria {
+					probs[o] = (1 - p) / float64(len(q.Criteria)-1)
 				}
+				probs[option] = p
 			}
-			data = append(data, item{Index: i, Embedding: vec})
+			switch key {
+			case "same":
+				pick("none", 0.97)
+				subjects := func(text string) (out string) {
+					for _, subject := range []string{"mock", "5433", "Chinese", "abandoned"} {
+						if strings.Contains(text, subject) {
+							out += subject + " "
+						}
+					}
+					return out
+				}
+				for option, description := range q.Criteria {
+					if about := subjects(req.State["new_note"]); option != "none" && about != "" && about == subjects(description) {
+						pick(option, 0.97)
+					}
+				}
+			case "scope":
+				pick("this_project", 0.97)
+				if note := req.State["note"]; strings.Contains(note, "Chinese") || strings.Contains(note, "docker") {
+					pick("everywhere", 0.95)
+				}
+			case "verdict":
+				pick("unrelated", 0.9)
+				for _, v := range verdicts {
+					if strings.Contains(req.State["remembered_fact"], v[0]) && strings.Contains(req.State["later_line"], v[1]) {
+						var p float64
+						_, _ = fmt.Sscan(v[3], &p)
+						pick(v[2], p)
+					}
+				}
+			default: // does a note matter for the task
+				p := 0.02
+				if strings.Contains(q.Instructions, req.State["task"]) {
+					p = 0.95
+				}
+				answers[key] = map[string]any{"type": "noul", "noul": p}
+				continue
+			}
+			answers[key] = map[string]any{"type": "choice", "probabilities": probs}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": answers})
 	}))
 	t.Cleanup(srv.Close)
 	cfg, _ := os.ReadFile(filepath.Join(home, "config.toml"))
 	t.Setenv("MGD_TEST_KEY", "test-key")
-	extra := "\n[embed]\nurl = \"" + srv.URL + "/v1/embeddings\"\nmodel = \"embed-1\"\napi_key_env = \"MGD_TEST_KEY\"\n"
+	extra := "\n[decide]\nurl = \"" + srv.URL + "/v1/systemone\"\napi_key_env = \"MGD_TEST_KEY\"\n"
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), append(cfg, []byte(extra)...), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return &calls
+	return &asked
 }
 
-// With an embedding model, a memory that says what another says is merged into it, whatever its
+// With a decision model, a memory that says what another says is merged into it, whatever its
 // name; what the user said in two projects becomes one global memory.
 func TestDuplicatesAndPromotion(t *testing.T) {
 	seed := func(project string) string {
@@ -429,11 +470,11 @@ func TestDuplicatesAndPromotion(t *testing.T) {
 	// the same project: one memory, under the name it already had, with the newer text
 	_, home := world(t)
 	distiller(t, home, answer)
-	calls := embedServer(t, home)
+	asked := decideServer(t, home)
 	old := seed("/home/dev/projects/shop-api")
 	out, code := run(t, "", "run", "--backfill", "2020-01-01")
-	if code != 0 || !strings.Contains(out, "+ "+old+"  [feedback]  /home/dev/projects/shop-api  (live, merged: says the same as "+old+" (") ||
-		!strings.Contains(out, "4 memories written") {
+	if code != 0 || !strings.Contains(out, "+ "+old+"  [feedback]  /home/dev/projects/shop-api  (live, merged: says the same as "+old+" (0.97))") ||
+		!strings.Contains(out, "4 memories written") || !strings.Contains(out, " decisions\n") {
 		t.Fatalf("run: exit %d\n%s", code, out)
 	}
 	files, _ := filepath.Glob(filepath.Join(home, "memories", "*.md"))
@@ -444,25 +485,19 @@ func TestDuplicatesAndPromotion(t *testing.T) {
 	if !strings.Contains(string(merged), "docker compose up test-db first") || !strings.Contains(string(merged), "name: db-no-mock") {
 		t.Fatalf("%s", merged)
 	}
-	// vectors are cached: a second look embeds nothing that is unchanged
-	vecs, _ := filepath.Glob(filepath.Join(home, "vectors", "*.f32"))
-	if len(vecs) == 0 || *calls == 0 {
-		t.Fatalf("%v, %d calls", vecs, *calls)
-	}
-	if out, code = run(t, "", "rm", old[:8]); code != 0 {
-		t.Fatalf("rm: exit %d\n%s", code, out)
-	}
-	if _, err := os.Stat(filepath.Join(home, "vectors", old+".f32")); err == nil {
-		t.Fatal("rm left the vector behind")
+	// the model is shown the fact, not the advice that follows it, and the memories by name
+	all := strings.Join(*asked, "\n")
+	if !strings.Contains(all, `"db-no-mock":"do not mock the database in tests"`) || strings.Contains(all, "the user rejected it") {
+		t.Fatalf("%s", all)
 	}
 
 	// another project: the user said the same there, so it holds everywhere
 	_, home = world(t)
 	distiller(t, home, answer)
-	embedServer(t, home)
+	decideServer(t, home)
 	old = seed("/home/dev/projects/billing")
 	out, code = run(t, "", "run", "--backfill", "2020-01-01")
-	if code != 0 || !strings.Contains(out, "-db-no-mock  [feedback]  every project  (live, made global: says the same as "+old+" (") {
+	if code != 0 || !strings.Contains(out, "-db-no-mock  [feedback]  every project  (live, made global: says the same as "+old+" (0.97))") {
 		t.Fatalf("run: exit %d\n%s", code, out)
 	}
 	if _, err := os.Stat(filepath.Join(home, "memories", old+".md")); err == nil {
@@ -476,13 +511,44 @@ func TestDuplicatesAndPromotion(t *testing.T) {
 	// an endpoint that cannot be reached costs no memory
 	_, home = world(t)
 	distiller(t, home, answer)
+	distill.RetryWait = time.Millisecond
 	cfg, _ := os.ReadFile(filepath.Join(home, "config.toml"))
-	if err := os.WriteFile(filepath.Join(home, "config.toml"), append(cfg, []byte("\n[embed]\nurl = \"http://127.0.0.1:1/v1/embeddings\"\nmodel = \"embed-1\"\n")...), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), append(cfg, []byte("\n[decide]\nurl = \"http://127.0.0.1:1/v1/systemone\"\n")...), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	seed("/home/dev/projects/shop-api")
-	if out, code = run(t, "", "run", "--backfill", "2020-01-01"); code != 0 || !strings.Contains(out, "embedding failed") || !strings.Contains(out, "4 memories written") {
+	if out, code = run(t, "", "run", "--backfill", "2020-01-01"); code != 0 || !strings.Contains(out, "kept without looking for duplicates") ||
+		!strings.Contains(out, "keeps the scope the distiller gave it") || !strings.Contains(out, "4 memories written") {
 		t.Fatalf("run: exit %d\n%s", code, out)
+	}
+}
+
+// The decision model settles the scope of what the user said where the distiller cannot: a
+// memory it called global, and one learnt outside any repository.
+func TestScopeByDecision(t *testing.T) {
+	_, home := world(t)
+	distiller(t, home, `[
+ {"name":"compose-for-databases","type":"reference","scope":"project","description":"databases for tests are started with docker compose on this machine",
+  "body":"On this machine test databases run under docker compose.","evidence":["2.1"]},
+ {"name":"never-mock","type":"feedback","scope":"global","description":"the order tests never mock the database",
+  "body":"The order tests of this shop must not mock the database.","evidence":["2.1"]},
+ {"name":"tests-take-seconds","type":"project","scope":"global","description":"a run of the order tests takes about eight seconds under docker",
+  "body":"The order tests finish in about eight seconds.","evidence":["3.4"]}
+]`)
+	decideServer(t, home)
+	out, code := run(t, "", "run", "--backfill", "2020-01-01")
+	for _, want := range []string{
+		// the fixture's project directory does not exist, so it is in no repository
+		`"compose-for-databases" is made global: learnt outside any repository, and it holds everywhere (0.95)`,
+		"-compose-for-databases  [reference]  every project  (live)",
+		`"never-mock" is kept in its project: it does not hold everywhere (0.03)`,
+		"-never-mock  [feedback]  /home/dev/projects/shop-api  (live)",
+		// what no user line backs is never asked about: it stays in its project
+		"-tests-take-seconds  [project]  /home/dev/projects/shop-api  (live until ",
+	} {
+		if code != 0 || !strings.Contains(out, want) {
+			t.Fatalf("run lacks %q: exit %d\n%s", want, code, out)
+		}
 	}
 }
 
@@ -566,38 +632,25 @@ func TestRecall(t *testing.T) {
 		t.Fatalf("a memory records its repository:\n%s", text)
 	}
 
-	// a reranker orders them by the task
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Query     string   `json:"query"`
-			Documents []string `json:"documents"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		type result struct {
-			Index int     `json:"index"`
-			Score float64 `json:"relevance_score"`
-		}
-		var results []result
-		for i, d := range req.Documents {
-			score := -100.0
-			if strings.Contains(d, req.Query) {
-				score = -0.5
-			}
-			results = append(results, result{Index: i, Score: score})
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
-	}))
-	defer srv.Close()
-	cfg := "[rerank]\nurl = \"" + srv.URL + "/v1/rerank\"\nmodel = \"rerank-1\"\n"
-	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0o600); err != nil {
+	// with a task, the decision model leaves out the facts that do not matter for it; the
+	// user's rules stay
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out, code = run(t, "", "recall", "--cwd", "/home/dev/projects/shop-api", "--task", "Deploy", "-n", "1"); code != 0 || !strings.Contains(out, "how the shop is deployed") || !strings.Contains(out, "-- 1 memory;") {
+	decideServer(t, home)
+	out, code = run(t, "", "recall", "--cwd", "/home/dev/projects/shop-api", "--task", "make release")
+	if code != 0 || !strings.Contains(out, "how the shop is deployed") || !strings.Contains(out, "use pnpm") || !strings.Contains(out, "writes in Chinese") ||
+		strings.Contains(out, "5433") || !strings.Contains(out, "-- 3 memories;") {
 		t.Fatalf("recall --task: exit %d\n%s", code, out)
 	}
-	srv.Close()
-	if out, code = run(t, "", "recall", "--cwd", "/home/dev/projects/shop-api", "--task", "Deploy", "-n", "1"); code != 0 || !strings.Contains(out, "reranking failed") || strings.Contains(out, "how the shop is deployed") || !strings.Contains(out, "-- 1 memory;") {
-		t.Fatalf("recall without the reranker: exit %d\n%s", code, out)
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("[decide]\nurl = \"http://127.0.0.1:1/v1/systemone\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code = run(t, "", "recall", "--cwd", "/home/dev/projects/shop-api", "--task", "make release"); code != 0 || !strings.Contains(out, "the decision model failed") || !strings.Contains(out, "5433") || !strings.Contains(out, "-- 4 memories;") {
+		t.Fatalf("recall without the decision model: exit %d\n%s", code, out)
+	}
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	// Claude Code's SessionStart hook: JSON in, JSON out, silence when there is nothing
@@ -622,25 +675,21 @@ func TestRecall(t *testing.T) {
 // prove something count.
 func TestVerify(t *testing.T) {
 	const project = "/home/dev/projects/shop-api"
-	verdicts := `[
- {"memory":"test-count","verdict":"confirms","line":"3.4","quote":"42 passed"},
- {"memory":"compose-test-db","verdict":"confirms","line":"[2.1]","quote":"docker compose 起 test-db"},
- {"memory":"service-file","verdict":"contradicts","line":"3.6","quote":"M src/order/order.service.ts"},
- {"memory":"filter-flag","verdict":"confirms","line":"3.4","quote":"99 passed"},
- {"memory":"nobody-asked","verdict":"confirms","line":"3.4","quote":"42 passed"}
-]`
-	setup := func(mode string) (home string, prompt string) {
+	// fact, line, verdict, probability
+	verdicts := [][4]string{
+		{"42 tests", "42 passed", "confirms", "0.95"},
+		{"started with docker compose", "docker compose 起 test-db", "confirms", "0.96"},
+		{"git status is clean", "M src/order/order.service.ts", "contradicts", "0.97"},
+		{"passed and total counts", "passed", "confirms", "0.7"}, // too unsure to count
+	}
+	setup := func(mode string) (home string, asked *[]string) {
 		_, home = world(t)
 		distiller(t, home, "[]")
 		cfg, _ := os.ReadFile(filepath.Join(home, "config.toml"))
 		if err := os.WriteFile(filepath.Join(home, "config.toml"), append(cfg, []byte(mode)...), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		path := filepath.Join(t.TempDir(), "verdicts")
-		if err := os.WriteFile(path, []byte(verdicts), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("MGD_TEST_VERDICTS", path)
+		asked = decideServer(t, home, verdicts...)
 		if err := os.MkdirAll(filepath.Join(home, "memories"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -652,7 +701,7 @@ func TestVerify(t *testing.T) {
 			"compose-test-db": {`["docker compose", "test-db"]`, "The tests need test-db, started with docker compose."},
 			// in the user's shell
 			"service-file": {`["git status", "order.service.ts"]`, "git status is clean for order.service.ts after the tests."},
-			// touched, but the verdict quotes what the line does not say
+			// touched, but no line settles it
 			"filter-flag": {`["passed", "total"]`, "The suite reports passed and total counts."},
 			// only the agent says so, and a failed result: neither proves anything
 			"db-port":     {`["5433", ".env.test"]`, "test-db listens on 5433; the setting is in .env.test."},
@@ -669,7 +718,7 @@ func TestVerify(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		return home, path + ".prompt"
+		return home, asked
 	}
 	read := func(home, name string) string {
 		data, err := os.ReadFile(filepath.Join(home, "memories", "00000000-"+name+".md"))
@@ -680,28 +729,27 @@ func TestVerify(t *testing.T) {
 	}
 
 	// "log", the default: the verdicts are reported and nothing changes
-	home, prompt := setup("")
+	home, asked := setup("")
 	before := read(home, "test-count")
 	out, code := run(t, "", "run", "--backfill", "2020-01-01")
-	if code != 0 || !strings.Contains(out, `would: 00000000-test-count is confirmed by "42 passed": live until `) ||
-		!strings.Contains(out, "2 distiller calls") || !strings.Contains(out, `; 2 confirmed, 1 disputed (only reported: distill.verify = "log")`) {
+	if code != 0 || !strings.Contains(out, `would: 00000000-test-count is confirmed by "`) || !strings.Contains(out, `42 passed, 42 total ⏎ Done in 8.1s" (0.95): live until `) ||
+		!strings.Contains(out, "1 distiller call,") || !strings.Contains(out, `; 2 confirmed, 1 disputed (only reported: distill.verify = "log"); `) {
 		t.Fatalf("run in log mode: exit %d\n%s", code, out)
 	}
 	if read(home, "test-count") != before || strings.Contains(read(home, "service-file"), "disputed") {
 		t.Fatal("log mode changed a memory")
 	}
-	asked, _ := os.ReadFile(prompt)
+	all := strings.Join(*asked, "\n")
 	for text, want := range map[string]bool{
-		"one JSON array of verdicts": true,
-		"MEMORY test-count: a fact about the shop's tests\nThe order suite has 42 tests": true,
-		"[3.4]   ✓ bash: Tests: 42 passed, 42 total ⏎ Done in 8.1s":                      true,
-		"[2.1] USER: 别 mock 数据库！我们一直用 docker compose 起 test-db。":                         true,
-		"[3.6] USER SHELL $ git status --short":                                          true,
-		"MEMORY db-port":                                                                 false, "MEMORY refused": false, "MEMORY one-anchor": false, "MEMORY own-session": false,
-		"ASSISTANT:": false, "ECONNREFUSED": false,
+		`"remembered_fact":"a fact about the shop's tests\nThe order suite has 42 tests`: true,
+		`✓ bash: Tests: 42 passed, 42 total ⏎ Done in 8.1s"`:                             true,
+		`"later_line":"USER: 别 mock 数据库！我们一直用 docker compose 起 test-db。`:                 true,
+		`"later_line":"USER SHELL $ git status --short`:                                  true,
+		"listens on 5433": false, "answers ECONNREFUSED": false, "single anchor": false, "From this very session": false,
+		"ASSISTANT:": false,
 	} {
-		if strings.Contains(string(asked), text) != want {
-			t.Fatalf("%q in the prompt: %v\n%s", text, !want, asked)
+		if strings.Contains(all, text) != want {
+			t.Fatalf("%q asked: %v\n%s", text, !want, all)
 		}
 	}
 
@@ -709,11 +757,11 @@ func TestVerify(t *testing.T) {
 	home, _ = setup("verify = \"on\"\n")
 	out, code = run(t, "", "run", "--backfill", "2020-01-01")
 	for _, want := range []string{
-		`00000000-test-count is confirmed by "42 passed": live until `,
-		`00000000-compose-test-db is confirmed by the user ("docker compose 起 test-db"): no longer on probation`,
-		`00000000-service-file is contradicted by "M src/order/order.service.ts": out of recall`,
-		"ignored a verdict on 00000000-filter-flag: its quote is not in the line it names",
-		"; 2 confirmed, 1 disputed\n",
+		`00000000-test-count is confirmed by "`, `" (0.95): live until `,
+		`00000000-compose-test-db is confirmed by the user, "USER: 别 mock 数据库`, `" (0.96): no longer on probation`,
+		`00000000-service-file is contradicted by "`, `" (0.97): out of recall`,
+		"00000000-filter-flag is touched by ", "none settles it (confirms 0.70, contradicts ",
+		"; 2 confirmed, 1 disputed; ",
 	} {
 		if code != 0 || !strings.Contains(out, want) || strings.Contains(out, "would:") {
 			t.Fatalf("run lacks %q: exit %d\n%s", want, code, out)
@@ -758,13 +806,10 @@ func TestVerify(t *testing.T) {
 		t.Fatalf("accept: exit %d\n%s", code, out)
 	}
 
-	// "off": no call at all for a session that only touches memories
-	home, prompt = setup("verify = \"off\"\n")
-	if out, code = run(t, "", "run", "--backfill", "2020-01-01"); code != 0 || !strings.Contains(out, "1 distiller call,") || strings.Contains(out, "confirmed") {
-		t.Fatalf("run with verify off: exit %d\n%s", code, out)
-	}
-	if _, err := os.Stat(prompt); err == nil {
-		t.Fatal("verdicts were asked for")
+	// "off": nothing is asked
+	home, asked = setup("verify = \"off\"\n")
+	if out, code = run(t, "", "run", "--backfill", "2020-01-01"); code != 0 || !strings.Contains(out, "1 distiller call,") || strings.Contains(out, "confirmed") || len(*asked) != 0 {
+		t.Fatalf("run with verify off: exit %d, %d questions\n%s", code, len(*asked), out)
 	}
 	_ = home
 	if out, code = run(t, "", "status"); code != 0 {

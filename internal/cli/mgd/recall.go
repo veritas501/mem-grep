@@ -22,7 +22,7 @@ func recallCmd(a *app) *cobra.Command {
 those of another project. Run it at the start of a session.
 
 Without --task the user's own rules come first, then facts, newer before older. With --task TEXT
-and a [rerank] endpoint in the settings they are ordered by what the session is about to do.
+and a [decide] endpoint in the settings, the facts that do not matter for the task are left out.
 Memories on probation are marked unreviewed; expired ones are left out.
 
 --hook is for Claude Code's SessionStart hook: it reads the hook's JSON on standard input (for the
@@ -53,7 +53,7 @@ working directory) and prints the memories as additional context. In ~/.claude/s
 			if err != nil && !hook {
 				return err
 			}
-			ms, warn, err := distill.Recall(cmd.Context(), a.store, distill.RecallOptions{Cwd: cwd, Task: task, Rerank: distill.HTTPReranker(set.Rerank), Limit: limit, Now: a.now()})
+			ms, warn, err := distill.Recall(cmd.Context(), a.store, distill.RecallOptions{Cwd: cwd, Task: task, Decide: distill.HTTPDecider(set.Decide), Threshold: set.Decide.Threshold, Limit: limit, Now: a.now()})
 			if hook {
 				text, _ := distill.RecallText(ms, maxChars)
 				if err != nil || text == "" {
@@ -65,7 +65,7 @@ working directory) and prints the memories as additional context. In ~/.claude/s
 				return err
 			}
 			if warn != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "mgd: reranking failed, showing the usual order: %v\n", warn)
+				fmt.Fprintf(cmd.ErrOrStderr(), "mgd: the decision model failed, showing the usual order: %v\n", warn)
 			}
 			text, left := distill.RecallText(ms, maxChars)
 			if text == "" {
@@ -82,7 +82,7 @@ working directory) and prints the memories as additional context. In ~/.claude/s
 	}
 	f := cmd.Flags()
 	f.StringVar(&cwd, "cwd", "", "the session's directory (default: the current one)")
-	f.StringVar(&task, "task", "", "what the session is about to do: orders the memories when a reranker is configured")
+	f.StringVar(&task, "task", "", "what the session is about to do: leaves out the facts that do not matter for it (needs [decide] in the settings)")
 	f.IntVarP(&limit, "limit", "n", 12, "at most N memories (0 = all)")
 	f.IntVar(&maxChars, "max-chars", 6000, "print about N characters at most (0 = no limit)")
 	f.BoolVar(&hook, "hook", false, "act as Claude Code's SessionStart hook: JSON in, JSON out")

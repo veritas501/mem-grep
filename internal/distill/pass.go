@@ -33,10 +33,10 @@ import (
 //     backs may be global;
 //   - a memory no user line backs is live on probation: it expires after the TTL unless accepted;
 //   - a memory tied to one moment (Transient) is dropped;
-//   - a later session that touches a memory on probation is asked whether it confirms or
-//     contradicts it (verify.go);
-//   - with an embedding model, a memory that says what another one says is merged into it, and
-//     what the user said in two projects becomes global (embed.go).
+//   - with a decision model (decide.go): a later session that touches a memory on probation
+//     confirms or contradicts it (verify.go); a memory that says what another one says is merged
+//     into it, and what the user said in two projects becomes global; a fact the user stated is
+//     global only when it holds on the whole machine.
 
 //go:embed prompt.md
 var systemPrompt string
@@ -57,8 +57,8 @@ type PassOptions struct {
 	// MaxCalls bounds the distiller calls of this pass; 0 means no bound.
 	MaxCalls int
 	Distill  Distiller
-	// Embed finds memories that say the same under another name; nil leaves that out.
-	Embed Embedder
+	// Decide is the decision model; nil leaves out what needs one (decide.go).
+	Decide Decider
 	// Logf reports what the pass did, one event a call (no trailing newline).
 	Logf func(format string, args ...any)
 	// Tick is called between distiller calls (the daemon refreshes its lock there).
@@ -69,10 +69,12 @@ type PassOptions struct {
 type Report struct {
 	Sessions int // sessions looked at
 	Quiet    int // of them, marked read without a call: no signal
-	Calls    int
-	Added    int // memories written (new or replaced)
-	Merged   int // of them, merged into a memory that said the same
-	Promoted int // of them, made global: the user said it in two projects
+	Calls    int // distiller calls
+	// Decisions counts the questions put to the decision model.
+	Decisions int
+	Added     int // memories written (new or replaced)
+	Merged    int // of them, merged into a memory that said the same
+	Promoted  int // of them, made global: the user said it in two projects
 	// Confirmed and Disputed count the memories on probation a later session spoke about
 	// (with distill.verify = "log": would have).
 	Confirmed int
@@ -345,20 +347,11 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 			return rep, ctx.Err()
 		}
 		rep.Sessions++
-		if set.Distill.Verify != VerifyOff {
+		if set.Distill.Verify != VerifyOff && opt.Decide != nil {
 			known, _ := List(store.MemoryDir())
 			if checks := touched(p, known, now); len(checks) > 0 {
-				if opt.MaxCalls > 0 && rep.Calls >= opt.MaxCalls {
-					rep.Capped = true
-					logf("stopped: %d distiller calls made, the rest waits for the next pass", rep.Calls)
-					return rep, nil
-				}
-				if opt.Tick != nil {
-					opt.Tick()
-				}
-				rep.Calls++
-				c, d, err := verify(ctx, p, checks, store, set, opt, logf)
-				rep.Confirmed, rep.Disputed = rep.Confirmed+c, rep.Disputed+d
+				c, d, asked, err := verify(ctx, p, checks, store, set, opt, logf)
+				rep.Confirmed, rep.Disputed, rep.Decisions = rep.Confirmed+c, rep.Disputed+d, rep.Decisions+asked
 				if ctx.Err() != nil {
 					return rep, ctx.Err()
 				}
@@ -420,23 +413,32 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 					continue
 				}
 				note, replaced := "", ""
-				if opt.Embed != nil {
-					vec := vectors{dir: filepath.Join(store.Home, "vectors"), model: set.Embed.Model, embed: opt.Embed}
+				if opt.Decide != nil {
+					if opt.Tick != nil {
+						opt.Tick()
+					}
+					if trusted(m) {
+						rep.Decisions += rescope(ctx, opt.Decide, &m, p, set.Decide.Threshold, logf)
+					}
 					all, _ := List(store.MemoryDir())
-					t, found, err := vec.findTwin(ctx, m, all, set.Embed.DupThreshold, now)
+					t, found, err := findTwin(ctx, opt.Decide, m, all, set.Decide.Threshold, now)
+					rep.Decisions++
+					if ctx.Err() != nil {
+						return rep, ctx.Err()
+					}
 					switch {
 					case err != nil:
-						logf("%s  embedding failed, %q is kept without looking for duplicates: %v", p.Info.Ref(), c.Name, err)
+						logf("%s  the decision model failed, %q is kept without looking for duplicates: %v", p.Info.Ref(), c.Name, err)
 					case found && t.promote:
 						// the same habit in a second project: one global memory instead of two
 						m.Name, m.Project, m.Repo = t.old.Name, "", ""
 						m.ID = MemoryID("", m.Name)
 						m.Evidence = append(m.Evidence, t.old.Evidence...)
-						replaced, note = t.old.ID, fmt.Sprintf(", made global: says the same as %s (%.2f)", t.old.ID, t.score)
+						replaced, note = t.old.ID, fmt.Sprintf(", made global: says the same as %s (%.2f)", t.old.ID, t.p)
 						rep.Promoted++
 					case found:
 						m.Name, m.Project, m.Repo, m.ID = t.old.Name, t.old.Project, t.old.Repo, t.old.ID
-						note = fmt.Sprintf(", merged: says the same as %s (%.2f)", t.old.ID, t.score)
+						note = fmt.Sprintf(", merged: says the same as %s (%.2f)", t.old.ID, t.p)
 						rep.Merged++
 					}
 				}
@@ -468,6 +470,32 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 		}
 	}
 	return rep, nil
+}
+
+// rescope lets the decision model settle where a memory the user's own line backs belongs, in
+// the two cases the distiller gets wrong: it called the memory global, or the session ran outside
+// any git checkout (a scratch directory is no project, yet its path would become one). A memory
+// the distiller called global stays global unless the model leans the other way; one from a
+// scratch directory becomes global only from the threshold on. It returns the questions asked.
+func rescope(ctx context.Context, decide Decider, m *Memory, p Pending, threshold float64, logf func(string, ...any)) int {
+	global := m.Project == ""
+	if !global && GitRoot(p.Info.Cwd) != "" {
+		return 0
+	}
+	prob, err := everywhere(ctx, decide, *m, p.Info.Cwd)
+	switch {
+	case err != nil:
+		logf("%s  the decision model failed, %q keeps the scope the distiller gave it: %v", p.Info.Ref(), m.Name, err)
+	case global && prob < 0.5:
+		m.Project, m.Repo = p.Info.Cwd, Repo(p.Info.Cwd)
+		m.ID = MemoryID(m.Project, m.Name)
+		logf("%s  %q is kept in its project: it does not hold everywhere (%.2f)", p.Info.Ref(), m.Name, prob)
+	case !global && prob >= threshold:
+		m.Project, m.Repo = "", ""
+		m.ID = MemoryID("", m.Name)
+		logf("%s  %q is made global: learnt outside any repository, and it holds everywhere (%.2f)", p.Info.Ref(), m.Name, prob)
+	}
+	return 1
 }
 
 // localDay is the day of a timestamp where the reader is.

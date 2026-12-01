@@ -24,7 +24,7 @@ Package map:
 | `internal/ir` | The intermediate representation everything downstream sees |
 | `internal/sources` | Adapters (`omp.go`, `gemini.go`, `qwen.go`, `opencode.go`, `dsh.go`, `zcode.go` checked against sessions the agents wrote; `antigravity.go` checked against real conversations; `mem.go` reads mem-grep's own memory store; `claude.go`, `codex.go` unverified skeletons), the shared GenAI-parts rendering (`parts.go`) and the registry |
 | `cmd/mgd`, `internal/cli/mgd` | mgd: run / daemon / status / recall / review / accept and the commands for looking at the work ([mem-distill.md](mem-distill.md)) |
-| `internal/distill` | What mgd does: the ledger of read turns, turn signals, a pass (excerpts, the distiller, checks, tiers), duplicates by embedding, recall, settings, locks, the memory store |
+| `internal/distill` | What mgd does: the ledger of read turns, turn signals, a pass (excerpts, the distiller, checks, tiers), the decision model (verification, duplicates, scope), recall, settings, locks, the memory store |
 | `internal/config` | Where each agent keeps its sessions: defaults, overridden by `MG_<AGENT>_DIRS` |
 | `internal/util`, `internal/version` | Redaction and text helpers, build identity |
 

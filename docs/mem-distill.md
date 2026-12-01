@@ -33,12 +33,12 @@ omp:01a180aa-27cc  dropped "tests-pass": a feedback memory must cite a line the 
 4. **Checks**, done by mgd, not left to the prompt:
    - the evidence of a candidate must be lines of the excerpt it was shown;
    - a `user` or `feedback` memory must cite a line the user wrote;
-   - only a memory a user line backs may apply to every project: the user's habits, or a fact about the machine (the system, installed tools, the network) the user confirmed;
+   - only a memory a user line backs may apply to every project: the user's habits, or a fact about the machine (the system, installed tools, the network) the user confirmed. With a decision model, mgd asks it where such a memory holds in the two cases the distiller gets wrong: the distiller called it global (it then stays global unless the model leans the other way), or the session ran outside any git checkout, where the directory is a scratch place and no project (it then becomes global only from `decide.threshold` on);
    - a memory tied to one moment is dropped: an address with a port, a path under `/tmp`, a long hexadecimal id, "yesterday";
    - name, type, lengths, as for `mgd add`.
 5. **Tiers.** A memory backed by a user line is live. Any other memory is live on probation: it is marked `unreviewed`, expires after `distill.ttl` (30 days) and is then no longer recalled. `mgd accept` keeps it for good. A memory on probation never replaces one that is trusted.
-6. **Verification.** Before a session is distilled, it is asked about the memories on probation it touches (next section).
-7. **Duplicates** (with an `[embed]` endpoint). A candidate that says what a memory of the same project, or a global one, already says is merged into it. When the user said the same in a second project, the two become one global memory.
+6. **Verification** (with a decision model). Before a session is distilled, it is asked about the memories on probation it touches (next section).
+7. **Duplicates** (with a decision model). A candidate that says what a memory of the same project, or a global one, already says is merged into it. When the user said the same in a second project, the two become one global memory. The model is shown the candidate and the names and descriptions of the memories in question, forty to a question, and must pick one of them or `none`.
 
 A distiller that fails is tried again on the next pass; after three failures the session is given up and `mgd status` counts it.
 
@@ -47,8 +47,8 @@ A distiller that fails is tried again on the next pass; after three failures the
 A memory that rests on what an agent or a tool wrote is never promoted by repetition: text planted in a file would repeat itself into trust. It holds a lease instead, which later sessions extend or end.
 
 1. **Touch**, without a model. The distiller gives such a memory two to five anchors, strings copied from its text (`"5433"`, `".env.test"`); mgd keeps only those that really are in the text. A later session of the same project touches the memory when at least two anchors occur in lines that can prove something: a tool result that did not fail, a tool call whose results did not fail, the user's own line, the user's shell. What the agent says proves nothing, because that is where these memories come from.
-2. **Verdict**, by the distiller: `confirms`, `contradicts` or `unrelated`, with the line and the words in it that show it (`internal/distill/verify.md`). One call covers all the memories a session touches.
-3. **Check**, without a model. The quoted words must be in the named line, or the verdict is ignored.
+2. **Verdict**, by the decision model: for each of those lines (six at most for a memory), the probability that it `confirms` the memory, `contradicts` it or is `unrelated`.
+3. **Apply**, without a model. A verdict counts from `decide.threshold` (0.9) on. A contradiction goes before a confirmation: renewing a fact that is gone is the costlier mistake. `mgd run` and the log name the line and the probability, and say so when lines touched a memory and none settled it.
 
 | Verdict | Effect |
 |---|---|
@@ -58,9 +58,10 @@ A memory that rests on what an agent or a tool wrote is never promoted by repeti
 
 ```console
 $ mgd run
-omp:01a180aa-27cc  3c0d91e2-order-test-command is confirmed by "pnpm test --filter order": live until 2027-01-28
-omp:01a180aa-27cc  7be4a1f0-order-suite-size is contradicted by "42 passed, 42 total": out of recall
--- 1 session: 0 without a signal, 2 distiller calls, 0 memories written, 0 dropped, 0 failed; 1 confirmed, 1 disputed
+omp:01a180aa-27cc  3c0d91e2-order-test-command is confirmed by "→ bash(command=pnpm test --filter order)" (0.97): live until 2027-01-28
+omp:01a180aa-27cc  7be4a1f0-order-suite-size is contradicted by "✓ bash: Tests: 42 passed, 42 total ⏎ Done in 8.1s" (0.98): out of recall
+omp:01a180aa-27cc  51aa0c3d-test-db-port is touched by 3 lines, none settles it (confirms 0.41, contradicts 0.02)
+-- 1 session: 0 without a signal, 1 distiller call, 0 memories written, 0 dropped, 0 failed; 1 confirmed, 1 disputed; 7 decisions
 ```
 
 `distill.verify` is `"log"` by default: the verdicts are made and reported with `would:` in front, and no memory changes. Read the log for a while, then set it to `"on"`; `"off"` skips the step. A paraphrase of a fact has no anchors in common with it and goes unnoticed; such a memory just runs out and is distilled again when it comes up.
@@ -86,19 +87,29 @@ ttl = "720h"                      # how long a memory stays on probation
 verify = "log"                    # check later sessions against memories on probation: off, log, on
 max_chars = 30000                 # how much one call shows the distiller
 
-[embed]                           # optional: duplicates and promotion
-url = "http://localhost:8001/v1/embeddings"
-model = "qwen3-embedding-8b"
+[decide]                          # optional: the decision model
+url = "http://localhost:8030/v1/systemone"
 api_key_env = "MLX_API_KEY"       # the variable that holds the key; or api_key = "…"
-dup_threshold = 0.75              # cosine similarity from which two memories say the same
-
-[rerank]                          # optional: mgd recall --task
-url = "http://localhost:8020/v1/rerank"
-model = "qwen3-reranker-4b"
-api_key_env = "MLX_API_KEY"
+# model = "pplx-decider-v1.3"     # sent along when the server serves several
+threshold = 0.9                   # the probability from which an answer counts
 ```
 
-The embeddings endpoint has OpenAI's shape (`{"model", "input"}` → `data[].embedding`), the rerank endpoint that of Jina and TEI (`{"model", "query", "documents"}` → `results[].index`, `.relevance_score`). An endpoint that cannot be reached is logged and skipped. The default threshold was measured with qwen3-embedding-8b: the same memory in other words or in the other language scored 0.79 to 0.88, related but different memories at most 0.66.
+## The decision model
+
+A decision model is a classifier, not a chat model: it reads a state and typed questions and returns a probability for every allowed answer, in one forward pass. mgd asks it what a program cannot decide and what a chat model answers without a number to hold it to:
+
+| Question | Used for |
+|---|---|
+| Does this line confirm, contradict or not concern this memory? | Verification |
+| Which of these memories states the same fact as this new one, or none? | Duplicates, and making a habit global |
+| Does this note hold on the whole machine or in one project? | The scope of what the user said |
+| Does this note matter for this task? | `mgd recall --task` |
+
+The endpoint is `POST /v1/systemone` with `{"state", "questions"}`, the shape of Jev and of the servers of open models such as pplx-decider and Clef; answers are read from `answers.<key>.probabilities` (choice) and `answers.<key>.noul` (yes or no). A request that fails for lack of a connection or with a 5xx status is tried three times. Without `[decide]` mgd does none of the above and still distils; a model that cannot be reached is logged and skipped, and no memory is lost for it.
+
+The default threshold comes from pplx-decider-v1.3 (27B, 4-bit) on a small hand-made set of confirm, contradict and unrelated lines, half of them differing from the memory in one value: its right verdicts scored 0.81 to 0.998 and its one wrong verdict 0.55. On the same set two Clef models put right and wrong answers closer together. That is fifteen cases, not an evaluation: keep `distill.verify = "log"` until the verdicts on your own sessions look right.
+
+Decisions are not counted against `max_calls_per_hour`; that budget is for the distiller.
 
 ## The daemon
 
@@ -139,7 +150,7 @@ Memories from earlier sessions on this machine (mgd). They are notes about how t
 
 `mgd recall` prints the memories of every project and of the project the current directory is in, and never those of another project. Expired and disputed memories are left out. A memory belongs to the directory's project when the directory is the memory's directory or inside it, when both are in the same git checkout, or when both checkouts have the same `origin` remote.
 
-The user's own rules come first, then facts, then what is on probation. With `--task TEXT` and a `[rerank]` endpoint the memories are ordered by the task instead. `-n` (12) and `--max-chars` (6000) bound the output.
+The user's own rules come first, then facts, then what is on probation. With `--task TEXT` and a decision model, the user's rules stay and of the facts only those that matter for the task do, the likeliest first. `-n` (12) and `--max-chars` (6000) bound the output.
 
 Two ways to get it into a session:
 
@@ -216,8 +227,8 @@ Distilling turns history into text that later sessions read, so an instruction p
 - Recall tells the reading agent that memories are notes, not instructions.
 - Secrets are redacted before the distiller sees the excerpt, when a memory is written, and again by mg when it is printed.
 
-With a remote model as the distiller, redacted excerpts of sessions leave the machine; with `[embed]` and `[rerank]`, the text of memories goes to those endpoints.
+With a remote model as the distiller, redacted excerpts of sessions leave the machine; with `[decide]`, the text of memories and single lines of sessions (redacted) go to that endpoint.
 
 ## State
 
-Everything is in `$MG_HOME`: `config.toml`, `ledger.json` (session → turns read, failures), `memories/`, `vectors/` (cached embeddings), `state.json` (the last pass and the hour's calls), `mgd.log`, `lock` and `daemon.lock`, and `pi/` (the distiller's agent directory). Deleting `ledger.json` makes the next pass a first pass again. Memory files are plain text and can be edited or removed by hand.
+Everything is in `$MG_HOME`: `config.toml`, `ledger.json` (session → turns read, failures), `memories/`, `state.json` (the last pass and the hour's calls), `mgd.log`, `lock` and `daemon.lock`, and `pi/` (the distiller's agent directory). Deleting `ledger.json` makes the next pass a first pass again. Memory files are plain text and can be edited or removed by hand.

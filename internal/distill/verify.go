@@ -2,7 +2,6 @@ package distill
 
 import (
 	"context"
-	_ "embed"
 	"fmt"
 	"sort"
 	"strings"
@@ -20,16 +19,16 @@ import (
 //     ("5433", ".env.test"). A later session of the same project touches the memory when at
 //     least two of them occur in lines that can prove something: a tool result that did not
 //     fail, a tool call whose results did not fail, the user's own line, the user's shell.
-//  2. Verdict (the distiller): confirms, contradicts or unrelated, with the line and the words
-//     in it that show it.
-//  3. Check (no model): the words must be in that line. Then a confirmation doubles the lease
-//     (TTL, 2×, 4×, at most 6×), once a day at most; a contradiction takes the memory out of
-//     recall. A confirmation by the user's own line makes the memory trusted, as for any memory.
+//  2. Verdict (the decision model, decide.go): for each of those lines, the probability that
+//     it confirms the memory, contradicts it, or is unrelated.
+//  3. Apply (no model): a verdict counts from decide.threshold on, and a contradiction goes
+//     before a confirmation. A confirmation doubles the lease (TTL, 2×, 4×, at most 6×), once a
+//     day at most; a contradiction takes the memory out of recall. A confirmation by the user's
+//     own line makes the memory trusted, as for any memory.
+//
+// Without a decision model in the settings nothing is verified.
 //
 // An agent's statement proves nothing here: that is where these memories come from.
-
-//go:embed verify.md
-var verifyPrompt string
 
 // Verify modes (distill.verify in the settings).
 const (
@@ -159,29 +158,9 @@ func touched(p Pending, known []Memory, now time.Time) []check {
 	return out
 }
 
-// shown is a line as the distiller sees it.
+// shown is a line as the decision model sees it.
 func shown(l ir.Line) string {
 	return strings.ReplaceAll(util.TruncateMiddle(util.Redact(l.Text), 800), "\n", " ⏎ ")
-}
-
-func verifyUserPrompt(p Pending, checks []check) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Project directory: %s\nLater session: %s\n", p.Info.Cwd, p.Info.Ref())
-	for _, c := range checks {
-		fmt.Fprintf(&b, "\nMEMORY %s: %s\n%s\nLines of the later session:\n", c.memory.Name, c.memory.Description, c.memory.Body)
-		for _, id := range c.order {
-			fmt.Fprintf(&b, "[%s] %s\n", id, shown(c.lines[id]))
-		}
-	}
-	return b.String()
-}
-
-// verdict is the distiller's answer for one memory.
-type verdict struct {
-	Memory  string `json:"memory"`
-	Verdict string `json:"verdict"`
-	Line    string `json:"line"`
-	Quote   string `json:"quote"`
 }
 
 // lease is how long a memory on probation lives after its n-th confirmation.
@@ -201,58 +180,66 @@ func dayOf(confirmation string) string {
 	return ""
 }
 
-// verify asks the distiller about the memories a session touches and applies what holds up.
-// The caller counts the call. It returns how many memories were confirmed and disputed.
-func verify(ctx context.Context, p Pending, checks []check, store Store, set Settings, opt PassOptions, logf func(string, ...any)) (confirmed, disputed int, err error) {
-	answer, err := opt.Distill(ctx, verifyPrompt, verifyUserPrompt(p, checks))
-	if err != nil {
-		return 0, 0, err
-	}
-	verdicts, err := parseArray[verdict](answer)
-	if err != nil {
-		return 0, 0, err
-	}
+// verify asks the decision model about the memories a session touches, line by line, and
+// applies what holds up. It returns how many memories were confirmed and disputed, and how many
+// questions it asked.
+func verify(ctx context.Context, p Pending, checks []check, store Store, set Settings, opt PassOptions, logf func(string, ...any)) (confirmed, disputed, asked int, err error) {
 	dry := ""
 	if set.Distill.Verify != VerifyOn {
 		dry = "would: "
 	}
-	byName := map[string]check{}
-	for _, c := range checks {
-		byName[c.memory.Name] = c
-	}
-	done := map[string]bool{}
 	ref := p.Info.Ref()
-	for _, v := range verdicts {
-		c, asked := byName[v.Memory]
-		if !asked || done[v.Memory] || (v.Verdict != "confirms" && v.Verdict != "contradicts") {
-			continue
-		}
-		id := evidenceIDRe.FindString(v.Line)
-		line, ok := c.lines[id]
-		quote := strings.TrimSpace(v.Quote)
-		if !ok || len([]rune(quote)) < 2 || !strings.Contains(shown(line), quote) {
-			logf("%s  ignored a verdict on %s: its quote is not in the line it names", ref, c.memory.ID)
-			continue
-		}
-		done[v.Memory] = true
+	threshold := set.Decide.Threshold
+	for _, c := range checks {
 		m := c.memory
+		// the strongest line for each verdict
+		best := map[string]string{}
+		top := map[string]float64{}
+		for _, id := range c.order {
+			if opt.Tick != nil {
+				opt.Tick()
+			}
+			probs, err := judge(ctx, opt.Decide, m, shown(c.lines[id]))
+			asked++
+			if err != nil {
+				return confirmed, disputed, asked, err
+			}
+			for _, v := range []string{confirms, contradicts} {
+				if probs[v] > top[v] {
+					top[v], best[v] = probs[v], id
+				}
+			}
+		}
+		verdict := unrelated
+		switch {
+		case top[contradicts] >= threshold: // the costlier mistake is to renew a fact that is gone
+			verdict = contradicts
+		case top[confirms] >= threshold:
+			verdict = confirms
+		}
+		if verdict == unrelated {
+			logf("%s  %s is touched by %d lines, none settles it (confirms %.2f, contradicts %.2f)", ref, m.ID, len(c.order), top[confirms], top[contradicts])
+			continue
+		}
+		id := best[verdict]
+		line := c.lines[id]
 		turn := strings.SplitN(id, ".", 2)[0]
 		day := opt.Now.UTC().Format("2006-01-02")
 		if t, ok := util.ParseTime(line.TS); ok {
 			day = t.UTC().Format("2006-01-02")
 		}
-		quoted := util.Truncate(quote, 80)
+		by := fmt.Sprintf("%q (%.2f)", util.Truncate(shown(line), 80), top[verdict])
 		switch {
-		case v.Verdict == "contradicts":
+		case verdict == contradicts:
 			m.Disputed = ref + "#" + turn
 			disputed++
-			logf("%s  %s%s is contradicted by %q: out of recall", ref, dry, m.ID, quoted)
+			logf("%s  %s%s is contradicted by %s: out of recall", ref, dry, m.ID, by)
 		case line.Role == ir.RoleUser:
 			// the user's own word: no longer on probation
 			m.Confirmed = append(m.Confirmed, ref+"#"+turn+"@"+day)
 			m.Expires = ""
 			confirmed++
-			logf("%s  %s%s is confirmed by the user (%q): no longer on probation", ref, dry, m.ID, quoted)
+			logf("%s  %s%s is confirmed by the user, %s: no longer on probation", ref, dry, m.ID, by)
 		case len(m.Confirmed) > 0 && dayOf(m.Confirmed[len(m.Confirmed)-1]) == day:
 			logf("%s  %s is confirmed again on %s: counted once a day", ref, m.ID, day)
 			continue
@@ -260,13 +247,13 @@ func verify(ctx context.Context, p Pending, checks []check, store Store, set Set
 			m.Confirmed = append(m.Confirmed, ref+"#"+turn+"@"+day)
 			m.Expires = opt.Now.Add(lease(time.Duration(set.Distill.TTL), len(m.Confirmed))).UTC().Format(time.RFC3339)
 			confirmed++
-			logf("%s  %s%s is confirmed by %q: live until %s", ref, dry, m.ID, quoted, localDay(m.Expires))
+			logf("%s  %s%s is confirmed by %s: live until %s", ref, dry, m.ID, by, localDay(m.Expires))
 		}
 		if dry == "" {
 			if err := store.Put(m); err != nil {
-				return confirmed, disputed, err
+				return confirmed, disputed, asked, err
 			}
 		}
 	}
-	return confirmed, disputed, nil
+	return confirmed, disputed, asked, nil
 }

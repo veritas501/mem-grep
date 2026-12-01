@@ -489,9 +489,8 @@ func (s Store) Accept(m Memory) error {
 	return s.Put(m)
 }
 
-// Remove deletes a memory from a store's directory, and its cached embedding.
+// Remove deletes a memory from a store's directory.
 func Remove(dir, id string) error {
-	_ = os.Remove(filepath.Join(filepath.Dir(dir), "vectors", id+".f32"))
 	return os.Remove(filepath.Join(dir, id+".md"))
 }
 

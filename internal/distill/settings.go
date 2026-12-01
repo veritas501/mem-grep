@@ -22,20 +22,14 @@ import (
 //	ttl = "720h"                     # how long a memory no user line backs stays live unreviewed
 //	verify = "log"                   # check later sessions against such memories: off, log, on
 //
-//	[embed]                          # optional: near-duplicate detection
-//	url = "http://host:8001/v1/embeddings"
-//	model = "qwen3-embedding-8b"
+//	[decide]                         # optional: the decision model (decide.go)
+//	url = "http://host:8030/v1/systemone"
 //	api_key_env = "MLX_API_KEY"      # or api_key = "…" (keep the file private)
-//	dup_threshold = 0.75             # cosine similarity from which two memories say the same
-//
-//	[rerank]                         # optional: mgd recall --task
-//	url = "http://host:8020/v1/rerank"
-//	model = "qwen3-reranker-4b"
-//	api_key_env = "MLX_API_KEY"
+//	# model = "pplx-decider-v1.3"    # sent along when the server serves several
+//	threshold = 0.9                  # the probability from which an answer counts
 type Settings struct {
 	Distill DistillSettings `toml:"distill"`
-	Embed   Endpoint        `toml:"embed"`
-	Rerank  Endpoint        `toml:"rerank"`
+	Decide  Endpoint        `toml:"decide"`
 }
 
 // DistillSettings say how a pass runs.
@@ -59,14 +53,14 @@ type Endpoint struct {
 	Model     string `toml:"model"`
 	APIKey    string `toml:"api_key"`
 	APIKeyEnv string `toml:"api_key_env"`
-	// DupThreshold is the cosine similarity from which two memories say the same ([embed] only).
-	// The default, 0.75, comes from qwen3-embedding-8b: the same memory in other words or in the
-	// other language scored 0.79 to 0.88, related but different memories 0.66 at most.
-	DupThreshold float64 `toml:"dup_threshold"`
+	// Threshold is the probability from which an answer of the decision model counts. The
+	// default, 0.9, comes from pplx-decider-v1.3 on a small hand-made set: its right verdicts
+	// scored 0.81 to 0.998, its wrong one 0.55.
+	Threshold float64 `toml:"threshold"`
 }
 
 // Configured reports whether the endpoint can be called.
-func (e Endpoint) Configured() bool { return e.URL != "" && e.Model != "" }
+func (e Endpoint) Configured() bool { return e.URL != "" }
 
 // Key returns the bearer key: api_key, else the variable api_key_env names.
 func (e Endpoint) Key() string {
@@ -98,7 +92,7 @@ func SettingsPath(home string) string { return filepath.Join(home, "config.toml"
 // unknown key is an error: a misspelt setting must not be ignored silently.
 func LoadSettings(home string) (Settings, error) {
 	s := Settings{Distill: DistillSettings{Idle: Duration(10 * time.Minute), Interval: Duration(5 * time.Minute), MaxCallsPerHour: 60,
-		TTL: Duration(30 * 24 * time.Hour), MaxChars: 30000, Verify: VerifyLog}, Embed: Endpoint{DupThreshold: 0.75}}
+		TTL: Duration(30 * 24 * time.Hour), MaxChars: 30000, Verify: VerifyLog}, Decide: Endpoint{Threshold: 0.9}}
 	path := SettingsPath(home)
 	meta, err := toml.DecodeFile(path, &s)
 	if errors.Is(err, os.ErrNotExist) {
@@ -112,6 +106,9 @@ func LoadSettings(home string) (Settings, error) {
 	}
 	if v := s.Distill.Verify; v != VerifyOff && v != VerifyLog && v != VerifyOn {
 		return s, fmt.Errorf("%s: distill.verify is %q: use off, log or on", path, v)
+	}
+	if t := s.Decide.Threshold; t <= 0.5 || t >= 1 {
+		return s, fmt.Errorf("%s: decide.threshold must be above 0.5 and below 1", path)
 	}
 	if s.Distill.MaxChars < 2000 {
 		return s, fmt.Errorf("%s: distill.max_chars must be at least 2000", path)

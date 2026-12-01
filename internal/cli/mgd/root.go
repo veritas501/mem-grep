@@ -696,7 +696,7 @@ read, unless --backfill says how far back to reach (--backfill 7d).`,
 			if !cmd.Flags().Changed("idle") {
 				sel.idle = time.Duration(set.Distill.Idle)
 			}
-			opt := distill.PassOptions{MaxCalls: maxCalls, Distill: a.distiller(set), Embed: distill.HTTPEmbedder(set.Embed), Logf: func(format string, args ...any) {
+			opt := distill.PassOptions{MaxCalls: maxCalls, Distill: a.distiller(set), Decide: distill.HTTPDecider(set.Decide), Logf: func(format string, args ...any) {
 				a.printf(format+"\n", args...)
 			}}
 			if opt.Options, err = sel.options(a); err != nil {
@@ -732,6 +732,9 @@ read, unless --backfill says how far back to reach (--backfill 7d).`,
 				if set.Distill.Verify != distill.VerifyOn {
 					a.printf(" (only reported: distill.verify = %q)", set.Distill.Verify)
 				}
+			}
+			if rep.Decisions > 0 {
+				a.printf("; %s", plural(rep.Decisions, "decision"))
 			}
 			a.printf("\n")
 			if err != nil {

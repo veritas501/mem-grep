@@ -63,7 +63,7 @@ func (a *app) daemonPass(ctx context.Context, log logger) {
 	}
 	defer lock.Release()
 	opt := distill.PassOptions{Options: distill.Options{Idle: time.Duration(set.Distill.Idle), Now: now}, Distill: a.distiller(set),
-		Embed: distill.HTTPEmbedder(set.Embed), Logf: log.printf, Tick: lock.Refresh}
+		Decide: distill.HTTPDecider(set.Decide), Logf: log.printf, Tick: lock.Refresh}
 	if set.Distill.MaxCallsPerHour > 0 {
 		opt.MaxCalls = budget
 	}
@@ -74,9 +74,9 @@ func (a *app) daemonPass(ctx context.Context, log logger) {
 	if err != nil {
 		log.printf("pass failed: %v", err)
 	}
-	if rep.Calls > 0 || rep.Skipped > 0 || err != nil {
-		log.printf("pass: %d sessions, %d without a signal, %d distiller calls, %d memories written, %d dropped, %d failed",
-			rep.Sessions, rep.Quiet, rep.Calls, rep.Added, rep.Dropped, rep.Failed)
+	if rep.Calls > 0 || rep.Decisions > 0 || rep.Skipped > 0 || err != nil {
+		log.printf("pass: %d sessions, %d without a signal, %d distiller calls, %d decisions, %d memories written, %d dropped, %d failed",
+			rep.Sessions, rep.Quiet, rep.Calls, rep.Decisions, rep.Added, rep.Dropped, rep.Failed)
 	}
 	state.Record(rep, err, a.now())
 	if err := state.Save(); err != nil {

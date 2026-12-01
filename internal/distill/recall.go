@@ -109,16 +109,20 @@ func within(dir, root string) bool {
 // RecallOptions say which session asks.
 type RecallOptions struct {
 	Cwd string
-	// Task, with Rerank, orders the memories by what the session is about to do.
+	// Task, with Decide, picks the memories by what the session is about to do.
 	Task   string
-	Rerank Reranker
-	Limit  int
-	Now    time.Time
+	Decide Decider
+	// Threshold is the probability from which a fact counts as mattering for the task.
+	Threshold float64
+	Limit     int
+	Now       time.Time
 }
 
 // Recall returns the memories for a session in Cwd, the most useful first: without a task the
-// user's own rules before facts, newer before older. warn is set when the reranker failed and
-// that order was used instead.
+// user's own rules before facts, newer before older. With a task and a decision model, the rules
+// stay (how the user works matters for every task) and of the facts only those that matter for
+// the task do, the likeliest first. warn is set when the decision model failed and the usual
+// order was used instead.
 func Recall(ctx context.Context, store Store, opt RecallOptions) (out []Memory, warn error, err error) {
 	all, err := List(store.MemoryDir())
 	if err != nil {
@@ -148,24 +152,29 @@ func Recall(ctx context.Context, store Store, opt RecallOptions) (out []Memory, 
 		}
 		return out[i].Created > out[j].Created
 	})
-	if opt.Task != "" && opt.Rerank != nil && len(out) > 1 {
-		docs := make([]string, len(out))
-		for i, m := range out {
-			docs[i] = embedText(m)
+	if opt.Task != "" && opt.Decide != nil {
+		var rules, facts []Memory
+		for _, m := range out {
+			if habit(m) {
+				rules = append(rules, m)
+			} else {
+				facts = append(facts, m)
+			}
 		}
-		if scores, rerr := opt.Rerank(ctx, opt.Task, docs); rerr != nil {
-			warn = rerr
+		if probs, derr := relevance(ctx, opt.Decide, opt.Task, facts); derr != nil {
+			warn = derr
 		} else {
-			order := make([]int, len(out))
-			for i := range order {
-				order[i] = i
+			order := make([]int, 0, len(facts))
+			for i := range facts {
+				if probs[i] >= opt.Threshold {
+					order = append(order, i)
+				}
 			}
-			sort.SliceStable(order, func(i, j int) bool { return scores[order[i]] > scores[order[j]] })
-			ranked := make([]Memory, len(out))
-			for i, k := range order {
-				ranked[i] = out[k]
+			sort.SliceStable(order, func(i, j int) bool { return probs[order[i]] > probs[order[j]] })
+			out = rules
+			for _, i := range order {
+				out = append(out, facts[i])
 			}
-			out = ranked
 		}
 	}
 	if opt.Limit > 0 && len(out) > opt.Limit {
