@@ -49,12 +49,6 @@ type Answer struct {
 // Decider answers questions about a state: one answer for each question, by its key.
 type Decider func(ctx context.Context, state any, questions map[string]Question) (map[string]Answer, error)
 
-// A request that gets no answer is given up after two minutes and tried again: the longest
-// question mgd asks (forty memories to choose from) took a 27B model about half a minute, about
-// a minute with another model busy on the same machine, and a model that has to load first adds
-// ten seconds. A connection that goes dead must not hold a pass for longer than that.
-var httpClient = &http.Client{Timeout: 2 * time.Minute}
-
 // RetryWait is how long a failed request waits before its second try; the third waits twice as
 // long.
 var RetryWait = 2 * time.Second
@@ -64,6 +58,10 @@ func HTTPDecider(e Endpoint) Decider {
 	if !e.Configured() {
 		return nil
 	}
+	// A request that gets no answer is given up after decide.timeout and tried again, so that a
+	// connection that went dead does not hold a pass for ever. Three tries must stay well under
+	// the half hour after which a lock nobody refreshed is taken over (lock.go).
+	client := &http.Client{Timeout: time.Duration(e.Timeout)}
 	return func(ctx context.Context, state any, questions map[string]Question) (map[string]Answer, error) {
 		request := map[string]any{"state": state, "questions": questions}
 		if e.Model != "" {
@@ -78,7 +76,7 @@ func HTTPDecider(e Endpoint) Decider {
 		}
 		// a connection that drops or a server that is restarting is tried again; a refusal is not
 		for attempt := 1; ; attempt++ {
-			retry, err := post(ctx, e, body, &answer)
+			retry, err := post(ctx, client, e, body, &answer)
 			if err == nil {
 				break
 			}
@@ -101,7 +99,7 @@ func HTTPDecider(e Endpoint) Decider {
 }
 
 // post sends one request; retry says whether a failure may pass (no connection, a 5xx status).
-func post(ctx context.Context, e Endpoint, body []byte, answer any) (retry bool, err error) {
+func post(ctx context.Context, client *http.Client, e Endpoint, body []byte, answer any) (retry bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL, bytes.NewReader(body))
 	if err != nil {
 		return false, err
@@ -110,7 +108,7 @@ func post(ctx context.Context, e Endpoint, body []byte, answer any) (retry bool,
 	if key := e.Key(); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return true, err
 	}

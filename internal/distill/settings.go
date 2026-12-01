@@ -27,6 +27,7 @@ import (
 //	api_key_env = "MLX_API_KEY"      # or api_key = "…" (keep the file private)
 //	# model = "pplx-decider-v1.3"    # sent along when the server serves several
 //	threshold = 0.9                  # the probability from which an answer counts
+//	timeout = "5m"                   # how long one request may take before it is tried again
 type Settings struct {
 	Distill DistillSettings `toml:"distill"`
 	Decide  Endpoint        `toml:"decide"`
@@ -57,6 +58,10 @@ type Endpoint struct {
 	// default, 0.9, comes from pplx-decider-v1.3 on a small hand-made set: its right verdicts
 	// scored 0.81 to 0.998, its wrong one 0.55.
 	Threshold float64 `toml:"threshold"`
+	// Timeout is how long one request may take; a request is tried three times. The longest
+	// question mgd asks (forty memories to choose from) took a 27B model on an M4 about half a
+	// minute, about a minute with another model busy beside it.
+	Timeout Duration `toml:"timeout"`
 }
 
 // Configured reports whether the endpoint can be called.
@@ -92,7 +97,7 @@ func SettingsPath(home string) string { return filepath.Join(home, "config.toml"
 // unknown key is an error: a misspelt setting must not be ignored silently.
 func LoadSettings(home string) (Settings, error) {
 	s := Settings{Distill: DistillSettings{Idle: Duration(10 * time.Minute), Interval: Duration(5 * time.Minute), MaxCallsPerHour: 60,
-		TTL: Duration(30 * 24 * time.Hour), MaxChars: 30000, Verify: VerifyLog}, Decide: Endpoint{Threshold: 0.9}}
+		TTL: Duration(30 * 24 * time.Hour), MaxChars: 30000, Verify: VerifyLog}, Decide: Endpoint{Threshold: 0.9, Timeout: Duration(5 * time.Minute)}}
 	path := SettingsPath(home)
 	meta, err := toml.DecodeFile(path, &s)
 	if errors.Is(err, os.ErrNotExist) {
@@ -109,6 +114,10 @@ func LoadSettings(home string) (Settings, error) {
 	}
 	if t := s.Decide.Threshold; t <= 0.5 || t >= 1 {
 		return s, fmt.Errorf("%s: decide.threshold must be above 0.5 and below 1", path)
+	}
+	if t := time.Duration(s.Decide.Timeout); t < 10*time.Second || t > 8*time.Minute {
+		// three tries of more than eight minutes outlast the lock of a pass (lock.go: staleAfter)
+		return s, fmt.Errorf("%s: decide.timeout must be between 10s and 8m", path)
 	}
 	if s.Distill.MaxChars < 2000 {
 		return s, fmt.Errorf("%s: distill.max_chars must be at least 2000", path)
