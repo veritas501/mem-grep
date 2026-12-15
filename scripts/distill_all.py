@@ -43,7 +43,6 @@ from rich.progress import (
     Progress,
     TextColumn,
     TimeElapsedColumn,
-    TimeRemainingColumn,
 )
 from rich.prompt import Confirm
 from rich.table import Table
@@ -134,6 +133,29 @@ def own_pid_namespace() -> str:
         return ""
 
 
+def wait_for_pass(home: Path, console: Console, patience: float = 30 * 60) -> None:
+    """Wait until nobody holds the lock of a pass, at most `patience` seconds.
+
+    For a daemon that cannot be stopped from here: mg mem run fails at once when the daemon is
+    in the middle of a pass. A lock nobody refreshed for half an hour is one mg takes over.
+    """
+    lock = home / "lock"
+    began = time.monotonic()
+    told = False
+    while time.monotonic() - began < patience:
+        try:
+            if time.time() - lock.stat().st_mtime > 30 * 60:
+                return
+        except OSError:
+            return  # no lock: nobody is writing
+        if not told:
+            console.print(
+                "A pass of that daemon is in progress; waiting for it to end…"
+            )
+            told = True
+        time.sleep(1)
+
+
 def stop_daemon(home: Path, console: Console) -> bool:
     """Ask a running daemon to stop and wait until it has given the lock up.
 
@@ -153,9 +175,11 @@ def stop_daemon(home: Path, console: Console) -> bool:
         console.print(
             f"[yellow]A daemon is running in another pid namespace (pid {pid} there): "
             "it was started from inside a sandbox or a container.[/]\n"
-            "It cannot be stopped from this shell. It will not disturb this run "
-            "(it finds the lock held and waits), but stop it where it runs if you can."
+            "It cannot be stopped from this shell: stop it where it runs if you can. "
+            "While this run holds the lock it waits; a pass of it that is in progress "
+            "is waited for first."
         )
+        wait_for_pass(home, console)
         return False
     # A lock left by a daemon that died without releasing it still holds its pid, which may by
     # now belong to something else: signal only what is the daemon. mg itself goes by the
@@ -339,10 +363,25 @@ def main() -> int:
     state = State()
     progress = Progress(
         TextColumn("[bold]turns read"), BarColumn(bar_width=None), MofNCompleteColumn(),
-        TextColumn("•"), TimeElapsedColumn(), TextColumn("• left"), TimeRemainingColumn(),
+        TextColumn("•"), TimeElapsedColumn(), TextColumn("• left {task.fields[eta]}"),
         expand=True,
     )  # fmt: skip
-    task = progress.add_task("turns", total=None)
+    task = progress.add_task("turns", total=None, eta="-:--:--")
+    # rich estimates the time left from the last half minute; the ledger moves once a session,
+    # minutes apart, so the estimate here is over the whole run: the turns the bar shows as read,
+    # against the time since the first reading. Sessions that end while the pass runs add to the
+    # total, never to what was read.
+    started: list[float] = []
+
+    def eta(read: int, left: int) -> str:
+        now = time.monotonic()
+        if not started:
+            started.append(now)
+        # the first sessions say little: one long session with two new turns reads as days
+        if read < 50 or now - started[0] < 600:
+            return "-:--:--"
+        seconds = int(left * (now - started[0]) / read)
+        return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
 
     proc = subprocess.Popen(
         cmd,
@@ -373,7 +412,12 @@ def main() -> int:
                     state.total_turns = max(state.total_turns, state.left_turns)
                     total, left = state.total_turns, state.left_turns
                 if total:
-                    progress.update(task, total=total, completed=total - left)
+                    progress.update(
+                        task,
+                        total=total,
+                        completed=total - left,
+                        eta=eta(total - left, left),
+                    )
             done.wait(60)
 
     reader = threading.Thread(target=read_output, daemon=True)
