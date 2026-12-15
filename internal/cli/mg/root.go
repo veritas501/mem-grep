@@ -58,27 +58,28 @@ Memories: mg mem recall prints what earlier sessions learnt about the user and t
 $MG_HOME/config.toml exists; mg --daemon runs it in the foreground. Searching never needs it.`
 
 type options struct {
-	agents   []string
-	project  string
-	since    string
-	until    string
-	paths    []string
-	asJSON   bool
-	color    string
-	regex    bool
-	caseSens bool
-	word     bool
-	any      bool
-	roles    []string
-	limit    int
-	context  int
-	full     bool
-	width    int
-	top      bool
-	after    int
-	before   int
-	timeout  time.Duration
-	maxChars int
+	agents      []string
+	project     string
+	since       string
+	until       string
+	paths       []string
+	asJSON      bool
+	color       string
+	regex       bool
+	caseSens    bool
+	word        bool
+	any         bool
+	roles       []string
+	limit       int
+	context     int
+	full        bool
+	width       int
+	top         bool
+	after       int
+	before      int
+	timeout     time.Duration
+	maxChars    int
+	includeSelf bool
 }
 
 type exitCode int
@@ -172,6 +173,7 @@ func addSearchFlags(c *cobra.Command, o *options) {
 	f.BoolVarP(&o.word, "word", "w", false, "match whole words only")
 	f.BoolVar(&o.any, "any", false, "a turn matches when any term matches (default: all terms)")
 	f.StringSliceVarP(&o.roles, "role", "r", nil, "only match lines of these roles: user, assistant, tool, result, shell, task, note, memory")
+	f.BoolVar(&o.includeSelf, "include-self", false, "also match mg's own search commands and search output")
 	if c.Name() != "sessions" {
 		f.IntVarP(&o.context, "context", "C", 0, "also print N lines around each matched line of the turn")
 		f.BoolVar(&o.full, "full", false, "print whole turns, uncut")
@@ -202,7 +204,7 @@ func Execute(args []string, extra ...*cobra.Command) int {
 // ---------------------------------------------------------------- setup
 
 func (o *options) query(terms []string) (grep.Query, error) {
-	q := grep.Query{Patterns: terms, Regex: o.regex, CaseSensitive: o.caseSens, Word: o.word, Any: o.any, Project: o.project}
+	q := grep.Query{Patterns: terms, Regex: o.regex, CaseSensitive: o.caseSens, Word: o.word, Any: o.any, Project: o.project, IncludeSelf: o.includeSelf}
 	now := time.Now()
 	var err error
 	if o.since != "" {

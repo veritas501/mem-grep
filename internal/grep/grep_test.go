@@ -186,3 +186,100 @@ func TestContainsFoldASCII(t *testing.T) {
 		t.Error("asciiFoldable")
 	}
 }
+
+func TestIsMGSearchSegment(t *testing.T) {
+	for seg, want := range map[string]bool{
+		"mg memfd":                    true,
+		"mg -r user 'mock|npm'":       true,
+		"mg --max-chars 500 mem-grep": true,
+		"mg -r tool,shell --since 15d --max-chars 3000 'mg '": true,
+		"mg search mem":                                                  true,
+		"mg sessions -p jev ECONNREFUSED":                                true,
+		"MG_NO_DAEMON=1 ~/.local/bin/mg 'ECONNREFUSED'":                  true,
+		"/usr/bin/time -v /home/u/.local/bin/mg -r memory mem-grep 2>&1": true,
+		"mem-grep docker":                                                true,
+		"mg sessions -p jev --since 30d 2>/dev/null":                     false,
+		"mg mem recall":                                                  false,
+		"mg mem status":                                                  false,
+		"mg show omp:01a180aa#3":                                         false,
+		"mg --version":                                                   false,
+		"mg --daemon":                                                    false,
+		"mg --help":                                                      false,
+		"mg":                                                             false,
+		`git commit -m "feat: mg mem recall"`:                            false,
+		`echo "mg foo"`:                                                  false,
+		"rg -n foo tests/cse2/check.py":                                  false,
+	} {
+		if got := isMGSearchSegment(seg); got != want {
+			t.Errorf("isMGSearchSegment(%q) = %v, want %v", seg, got, want)
+		}
+	}
+}
+
+func TestExcludeSelfSearch(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "self.jsonl")
+	lines := []string{
+		`{"type":"session","id":"self-0001","timestamp":"2026-12-15T00:00:00Z","cwd":"/work/app"}`,
+		// Turn 1: real work mentioning xyzzy
+		`{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-15T00:01:00Z","message":{"role":"user","content":[{"type":"text","text":"check the repo"}]}}`,
+		`{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-15T00:01:01Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"rg xyzzy src/"}}]}}`,
+		`{"type":"message","id":"r1","parentId":"a1","timestamp":"2026-12-15T00:01:02Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"src/main.go:10: xyzzy"}]}}`,
+		// Turn 2: pure mg search + mg search output (should be excluded by default)
+		`{"type":"message","id":"u2","parentId":"r1","timestamp":"2026-12-15T00:02:00Z","message":{"role":"user","content":[{"type":"text","text":"find old notes"}]}}`,
+		`{"type":"message","id":"a2","parentId":"u2","timestamp":"2026-12-15T00:02:01Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"c2","name":"run_command","arguments":{"CommandLine":"mg -r tool 'xyzzy' | head -n 10","WaitMsBeforeAsync":5000}}]}}`,
+		`{"type":"message","id":"r2","parentId":"a2","timestamp":"2026-12-15T00:02:02Z","message":{"role":"toolResult","toolCallId":"c2","toolName":"run_command","content":[{"type":"text","text":"omp:self-0001#1  xyzzy\n-- 1 turn in 1 session matched, newest first; searched 1 session files in 1ms"}]}}`,
+		// Turn 3: chained mg mem recall + mg xyzzy (mg mem recall stays searchable, mg xyzzy is masked)
+		`{"type":"message","id":"u3","parentId":"r2","timestamp":"2026-12-15T00:03:00Z","message":{"role":"user","content":[{"type":"text","text":"start task"}]}}`,
+		`{"type":"message","id":"a3","parentId":"u3","timestamp":"2026-12-15T00:03:01Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"c3","name":"bash","arguments":{"command":"mg mem recall; mg xyzzy -r user --top"}}]}}`,
+		// Turn 4: chained mg search + real command mentioning xyzzy (only real command matches)
+		`{"type":"message","id":"u4","parentId":"a3","timestamp":"2026-12-15T00:04:00Z","message":{"role":"user","content":[{"type":"text","text":"inspect files"}]}}`,
+		`{"type":"message","id":"a4","parentId":"u4","timestamp":"2026-12-15T00:04:01Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"c4","name":"bash","arguments":{"command":"mg xyzzy -r user --top; ls xyzzy-dir"}}]}}`,
+		// Turn 5: user shell running mg search
+		`{"type":"message","id":"u5","parentId":"a4","timestamp":"2026-12-15T00:05:00Z","message":{"role":"user","content":[{"type":"text","text":"ran a shell command"}]}}`,
+		`{"type":"message","id":"s5","parentId":"u5","timestamp":"2026-12-15T00:05:01Z","message":{"role":"bashExecution","command":"mg xyzzy","exitCode":1,"output":"-- no matches; searched 1 session file in 1ms"}}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := sources.FileFor(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []ir.SourceFile{f}
+
+	// Default search for xyzzy: skips Turn 2 (pure mg search + output), Turn 3 (mg xyzzy), and Turn 5 (shell mg xyzzy);
+	// keeps Turn 4 (ls xyzzy-dir) and Turn 1 (rg xyzzy src/).
+	q := Query{Patterns: []string{"xyzzy"}}
+	hits, _, err := Search(files, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := referenceSearch(t, files, q)
+	sameHits(t, "exclude-self", hits, ref)
+	if len(hits) != 2 || hits[0].Turn.Index != 4 || hits[1].Turn.Index != 1 {
+		t.Fatalf("want turns [4, 1], got %d hits: %+v", len(hits), hits)
+	}
+	// In Turn 4, only the second occurrence (ls xyzzy-dir) should be matched, not mg xyzzy.
+	toolLine := hits[0].Turn.Lines[1].Text
+	if len(hits[0].Matched[1]) != 1 || !strings.HasPrefix(toolLine[hits[0].Matched[1][0][0]:], "xyzzy-dir") {
+		t.Fatalf("turn 4 matched wrong span: %q %v", toolLine, hits[0].Matched[1])
+	}
+
+	// Non-search subcommands like `mg mem recall` remain searchable by default.
+	memHits, _, err := Search(files, Query{Patterns: []string{"mg mem recall"}, Roles: []ir.Role{ir.RoleTool}})
+	if err != nil || len(memHits) != 1 || memHits[0].Turn.Index != 3 {
+		t.Fatalf("mg mem recall should remain searchable: err=%v hits=%d", err, len(memHits))
+	}
+
+	// With IncludeSelf, all 5 turns match xyzzy and match referenceSearch.
+	qAll := Query{Patterns: []string{"xyzzy"}, IncludeSelf: true}
+	allHits, _, err := Search(files, qAll)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameHits(t, "include-self", allHits, referenceSearch(t, files, qAll))
+	if len(allHits) != 5 {
+		t.Fatalf("want 5 hits with IncludeSelf, got %d", len(allHits))
+	}
+}

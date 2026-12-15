@@ -48,9 +48,20 @@ func referenceSearch(t *testing.T, files []ir.SourceFile, q Query) []Hit {
 				if m.roles != nil && !m.roles[l.Role] {
 					continue
 				}
+				var masked [][2]int
+				if !q.IncludeSelf {
+					masked = selfMaskedSpans(l)
+					if len(masked) == 1 && masked[0][0] == 0 && masked[0][1] == len(l.Text) {
+						continue
+					}
+				}
 				for pi, term := range m.terms {
+					var locs [][2]int
 					for _, loc := range term.re.FindAllStringIndex(l.Text, -1) {
-						matched[i] = append(matched[i], [2]int{loc[0], loc[1]})
+						locs = append(locs, [2]int{loc[0], loc[1]})
+					}
+					for _, loc := range filterUnmasked(locs, masked) {
+						matched[i] = append(matched[i], loc)
 						hit[pi] = true
 					}
 				}

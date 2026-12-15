@@ -46,6 +46,7 @@ mg search show                     # a term that is also a command name
 | `--timeout D` | Stop searching after D (`2s`, `500ms`; default none). Files not yet read are left unread, newest first, and the footer says `TIMED OUT`. Finding nothing then is **inconclusive** (exit 3), not "no match" |
 | `--max-chars N` | Stop printing once about N characters are out (search and `show`). The first result is always printed; the footer says how much is left (default: no limit) |
 | `--top` | Count distinct matched strings instead of listing turns |
+| `--include-self` | Also match `mg`'s own search commands and search output (excluded by default so a search does not hit its own invocation first) |
 | `--path P` | Search these files / directories instead of the default locations |
 | `--json` | JSON Lines |
 | `--color` | `auto` (default; only on a terminal), `always`, `never` |

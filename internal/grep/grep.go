@@ -57,6 +57,9 @@ type Query struct {
 	// Partial lets hits carry only the lines the search decoded (the others Elided), for callers
 	// that use matched lines only (--top, counts); otherwise their sessions are read again.
 	Partial bool
+	// IncludeSelf keeps matches inside mg's own search commands and search output (excluded by
+	// default so a search does not hit its own invocation first).
+	IncludeSelf bool
 }
 
 // SessionInfo identifies a session in results.
@@ -541,8 +544,15 @@ func (m *Matcher) match(t Turn, sc *scratch) ([][][2]int, bool) {
 		if l.Elided || m.roles != nil && !m.roles[l.Role] {
 			continue
 		}
+		var masked [][2]int
+		if !m.q.IncludeSelf {
+			masked = selfMaskedSpans(l)
+			if len(masked) == 1 && masked[0][0] == 0 && masked[0][1] == len(l.Text) {
+				continue
+			}
+		}
 		for pi := range m.terms {
-			locs := m.find(&m.terms[pi], l.Text, sc)
+			locs := filterUnmasked(m.find(&m.terms[pi], l.Text, sc), masked)
 			if len(locs) == 0 {
 				continue
 			}
