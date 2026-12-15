@@ -47,14 +47,14 @@ A distiller that fails is tried again on the next pass; after three failures the
 A memory that rests on what an agent or a tool wrote is never promoted by repetition: text planted in a file would repeat itself into trust. It holds a lease instead, which later sessions extend or end.
 
 1. **Touch**, without a model. The distiller gives such a memory two to five anchors, strings copied from its text (`"5433"`, `".env.test"`); mg keeps only those that really are in the text. A later session of the same project touches the memory when at least two anchors occur in lines that can prove something: a tool result that did not fail, a tool call whose results did not fail, the user's own line, the user's shell. What the agent says proves nothing, because that is where these memories come from.
-2. **Verdict**, by the decision model: for each of those lines (six at most for a memory), the probability that it `confirms` the memory, `contradicts` it or is `unrelated`.
-3. **Apply**, without a model. A verdict counts from `decide.threshold` (0.9) on. A contradiction goes before a confirmation: renewing a fact that is gone is the costlier mistake. `mg mem run` and the log name the line and the probability, and say so when lines touched a memory and none settled it.
+2. **Verdict**, by the decision model: for each of those lines (six at most for a memory), the probability that it `confirms` the memory, `contradicts` it or is `unrelated`. A suspected contradiction is double-checked by `[decide]` (the main model when `[decide.fast]` is configured) with the surrounding non-assistant lines of that turn at `decide.threshold`, so transient actions such as container restarts or one-off test flags do not kill valid memories.
+3. **Apply**, without a model. A confirmation counts from `decide.fast.threshold` (or `decide.threshold`) on; a contradiction counts only when the turn-context check reaches `decide.threshold` (0.9). `mg mem run` and the log name the line and the probability, and say so when lines touched a memory and none settled it.
 
 | Verdict | Effect |
 |---|---|
-| Confirmed by a tool call or result, or the user's shell | The lease becomes 2×, then 4×, at most 6× the TTL (60, 120, 180 days), counted once a day. The memory stays `unreviewed` |
+| Confirmed by a tool call or result, or the user's shell | The lease becomes 2×, then 4×, at most 6× the TTL (60, 120, 180 days), counted once a day. After three distinct days of independent confirmations, a project fact (`project` or `reference`) graduates out of probation automatically |
 | Confirmed by the user's own line | The memory is no longer on probation |
-| Contradicted | The memory is out of recall at once; the file is kept and marked `disputed by <turn>` |
+| Contradicted (confirmed with turn context) | The memory is out of recall at once; the file is kept and marked `disputed by <turn>` |
 
 ```console
 $ mg mem run
@@ -99,6 +99,12 @@ threshold = 0.9                   # the probability from which a verdict on a me
 same_threshold = 0.9              # … from which two memories say the same
 scope_threshold = 0.7             # … from which a fact holds on the whole machine
 timeout = "5m"                    # how long one request may take (10s to 8m); it is tried three times
+
+[decide.fast]                     # optional: a second, faster model. It gives the verdicts on
+url = "http://host:8060/v1/systemone"   # memories and shortlists the store for [decide]
+threshold = 0.85                  # for its verdicts: a smaller model is less sure when it is right
+same_floor = 0.1                  # when it gives no memory this much, none says the same: [decide] is not asked
+# model, api_key, api_key_env, timeout: those of [decide] unless given here
 ```
 
 ## The decision model
@@ -117,6 +123,10 @@ The endpoint is `POST /v1/systemone` with `{"state", "questions"}`, the shape of
 The default threshold comes from pplx-decider-v1.3 (27B, 4-bit) on a small hand-made set of confirm, contradict and unrelated lines, half of them differing from the memory in one value: its right verdicts scored 0.81 to 0.998 and its one wrong verdict 0.55. On the same set two Clef models put right and wrong answers closer together. That is fifteen cases, not an evaluation: keep `distill.verify = "log"` until the verdicts on your own sessions look right.
 
 The other two thresholds come from real memories and the same model. A new memory and the one that did say the same scored 0.99 and more; the nearest memory that did not, 0.31 at most. Of facts learnt outside a repository, those about the network and the system scored 0.97 and more for the whole machine, a habit of the user 0.75, the path of one tool's directory 0.50. `mg mem run` and the log print the probability of every such decision, also when nothing follows from it (`nearest: … (0.31)`, `keeps its scope: … 0.50`), so the thresholds can be judged on your own data.
+
+**A second, faster model.** Two things a pass asks grow with the store. For every new memory the decision model reads all memories of the project and all global ones, forty a question, to find one that says the same; and for every line that touches a memory on probation it gives a verdict, up to six lines a memory. In a backfill of a long history, with some 900 memories in the store, a pass waited 51 s for the distiller and 8 m 45 s for the decisions on the seven memories it proposed. `[decide.fast]` names a smaller model for the bulk of that: it gives the verdicts, with its own threshold, shortlists the store for the decision model on duplicate checks, and scores `mg mem recall --task` (shortlisting large stores forty at a time before scoring the top candidates). When it gives no memory a probability of `same_floor` or more, none says the same, the case for most new memories, and `[decide]` is not asked at all (`same_floor = 0` always asks). Whether two memories do say the same is still decided by `[decide]`, as is the scope; a duplicate the fast model overlooks stays a duplicate in the store, and no memory is lost for it. A fast model that fails is done without.
+
+Measured on an M4 with pplx-decider-v1.3 (27B, 4-bit) and pplx-decider-flash-v1.3 (8-bit), on real memories: a verdict on a line took 6.4 s and 1.1 s (239 lines about 41 memories); counted from 0.85 on, the small model confirmed 12 memories where the large one, from 0.9 on, confirmed 15, 9 of them the same. Looking for a duplicate among 50 to 340 memories took 47 to 249 s without the shortlist and 18 to 48 s with it; in 11 of 14 cases both ways named the same nearest memory, and in the other three the nearest scored 0.54 at most, far from a merge. None of the fourteen had a duplicate in the store, so how often the shortlist loses a real one is not measured. For the floor, forty memories were each looked for by their body alone, in the store with and without the memory itself: the small model gave the memory itself 0.61 at least (0.98 and more for 32 of them) and always more than any other, and the best of the others less than 0.1 for 25 of the forty, so about that share of new memories no longer waits for the large model; a body is easier to match to its own description than a real restatement would be, hence a floor well below 0.61. Asking about all lines of a memory in one request was no faster. Read by hand, most of the contradictions either model found were wrong (a container taken down for a restart is not a fact that is gone): one more reason to keep `distill.verify = "log"` for now. `mg mem run` ends by saying how long the pass waited for the distiller, for decisions on new memories and for verdicts on known ones.
 
 Decisions are not counted against `max_calls_per_hour`; that budget is for the distiller.
 
@@ -170,15 +180,17 @@ Memories from earlier sessions on this machine (mg mem). They are notes about ho
   测试不要 mock 数据库，用 docker compose 起 test-db。
   **Why:** 用户明确拒绝了 mock 方案。
   **How to apply:** 跑测试前先 docker compose -f docker-compose.test.yml up -d test-db。
+  [id: a008d666]
 - [reference, unreviewed] test-db listens on port 5433, set in .env.test
   The test database listens on 5433; the setting is in .env.test.
+  [id: f5cdcc35]
 
--- 2 memories; search all of them with: mg -r memory TERM
+-- 2 memories; search all of them with: mg -r memory TERM; remove stale: mg mem rm ID
 ```
 
 `mg mem recall` prints the memories of every project and of the project the current directory is in, and never those of another project. Expired and disputed memories are left out. A memory belongs to the directory's project when the directory is the memory's directory or inside it, when both are in the same git checkout, or when both checkouts have the same `origin` remote.
 
-The user's own rules come first, then facts, then what is on probation. With `--task TEXT` and a decision model, the user's rules stay and of the facts only those that matter for the task do, the likeliest first. `-n` (12) and `--max-chars` (6000) bound the output.
+When both global and project memories exist, this project keeps the majority of the `-n` (12) slots and `--max-chars` (6000) budget (with room for both project rules and project facts), so a large set of global habits never crowds it out. Within each section, the user's own rules come first, then facts, then what is on probation. With `--task TEXT` and a decision model (`[decide.fast]` when configured, else `[decide]`), rules keep their share and the rest goes to facts that matter for the task, the likeliest first.
 
 Two ways to get it into a session:
 

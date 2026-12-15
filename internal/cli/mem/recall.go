@@ -53,7 +53,7 @@ working directory) and prints the memories as additional context. In ~/.claude/s
 			if err != nil && !hook {
 				return err
 			}
-			ms, warn, err := distill.Recall(cmd.Context(), a.store, distill.RecallOptions{Cwd: cwd, Task: task, Decide: distill.HTTPDecider(set.Decide), Threshold: 0.5, Limit: limit, Now: a.now()})
+			ms, warn, err := distill.Recall(cmd.Context(), a.store, distill.RecallOptions{Cwd: cwd, Task: task, Decide: distill.HTTPDecider(set.Decide), Fast: distill.FastDecider(set.Decide), Threshold: 0.5, Limit: limit, Now: a.now()})
 			if hook {
 				text, _ := distill.RecallText(ms, maxChars)
 				if err != nil || text == "" {
@@ -76,7 +76,7 @@ working directory) and prints the memories as additional context. In ~/.claude/s
 			if left > 0 {
 				a.printf("; %d more did not fit (--max-chars)", left)
 			}
-			a.printf("; search all of them with: mg -r memory TERM\n")
+			a.printf("; search all of them with: mg -r memory TERM; remove stale: mg mem rm ID\n")
 			return nil
 		},
 	}

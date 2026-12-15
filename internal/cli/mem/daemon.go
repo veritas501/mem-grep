@@ -67,7 +67,7 @@ func (a *app) daemonPass(ctx context.Context, log logger) {
 		return
 	}
 	opt := distill.PassOptions{Options: distill.Options{Idle: time.Duration(set.Distill.Idle), Now: now}, Distill: a.distiller(set),
-		Decide: distill.HTTPDecider(set.Decide), Logf: log.printf, Tick: lock.Refresh}
+		Decide: distill.HTTPDecider(set.Decide), Fast: distill.FastDecider(set.Decide), Logf: log.printf, Tick: lock.Refresh}
 	if set.Distill.MaxCallsPerHour > 0 {
 		opt.MaxCalls = budget
 	}
@@ -79,8 +79,8 @@ func (a *app) daemonPass(ctx context.Context, log logger) {
 		log.printf("pass failed: %v", err)
 	}
 	if rep.Calls > 0 || rep.Decisions > 0 || rep.Skipped > 0 || err != nil {
-		log.printf("pass: %d sessions, %d without a signal, %d distiller calls, %d decisions, %d memories written, %d dropped, %d failed",
-			rep.Sessions, rep.Quiet, rep.Calls, rep.Decisions, rep.Added, rep.Dropped, rep.Failed)
+		log.printf("pass: %d sessions, %d without a signal, %d distiller calls, %d decisions, %d memories written, %d dropped, %d failed%s",
+			rep.Sessions, rep.Quiet, rep.Calls, rep.Decisions, rep.Added, rep.Dropped, rep.Failed, waited(rep))
 	}
 	state.Record(rep, err, a.now())
 	if err := state.Save(); err != nil {
@@ -197,6 +197,9 @@ func statusCmd(a *app) *cobra.Command {
 				a.printf("decide     %s, but $%s is not set: put it into %s\n", d.URL, d.APIKeyEnv, filepath.Join(a.store.Home, "env"))
 			default:
 				a.printf("decide     %s (counts from: verdict %.2f, same %.2f, scope %.2f)\n", d.URL, d.Threshold, d.SameThreshold, d.ScopeThreshold)
+				if v := d.ForFast(); d.Fast != nil {
+					a.printf("           fast model %s: verdicts on memories (count from %.2f), shortlist of duplicates\n", v.URL, v.Threshold)
+				}
 			}
 
 			l, err := distill.LoadLedger(a.store.Home)

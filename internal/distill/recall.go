@@ -109,9 +109,11 @@ func within(dir, root string) bool {
 // RecallOptions say which session asks.
 type RecallOptions struct {
 	Cwd string
-	// Task, with Decide, picks the memories by what the session is about to do.
+	// Task, with Decide or Fast, picks the memories by what the session is about to do.
 	Task   string
 	Decide Decider
+	// Fast is the faster decision model ([decide.fast]), preferred for task relevance when set.
+	Fast Decider
 	// Threshold is the probability from which a fact counts as mattering for the task: 0.5, the
 	// model's own yes. Leaving a fact out costs little, and nothing is lost: mg still finds it.
 	Threshold float64
@@ -119,50 +121,74 @@ type RecallOptions struct {
 	Now       time.Time
 }
 
-// Recall returns the memories for a session in Cwd, the most useful first: without a task the
-// user's own rules before facts, newer before older. With a task and a decision model, the rules
-// stay (how the user works matters for every task) and of the facts only those that matter for
-// the task do, the likeliest first. warn is set when the decision model failed and the usual
-// order was used instead.
+// splitCap divides total slots between two buckets of lengths aLen and bLen, aiming to give the
+// first at most aCap when the second has items too, and spilling unused slots either way.
+func splitCap(total, aLen, bLen, aCap int) (int, int) {
+	if total <= 0 {
+		return aLen, bLen
+	}
+	bCap := total - aCap
+	if bLen < bCap {
+		aCap += bCap - bLen
+		bCap = bLen
+	}
+	if aLen < aCap {
+		bCap += aCap - aLen
+		aCap = aLen
+	}
+	return min(aLen, aCap), min(bLen, bCap)
+}
+
+// Recall returns the memories for a session in Cwd, balancing global habits with this project's
+// rules and facts so a large global store never crowds out project memories. Without a task,
+// rules come before facts and trusted before unreviewed, newer before older. With a task and a
+// decision model, the rules keep their share and the rest goes to facts that matter for the task,
+// likeliest first. warn is set when the decision model failed and the usual order was used.
 func Recall(ctx context.Context, store Store, opt RecallOptions) (out []Memory, warn error, err error) {
 	all, err := List(store.MemoryDir())
 	if err != nil {
 		return nil, nil, err
 	}
 	root, repo := GitRoot(opt.Cwd), Repo(opt.Cwd)
+	var projRules, projFacts, globRules, globFacts []Memory
 	for _, m := range all {
 		if (m.Unreviewed() && m.Expired(opt.Now)) || (m.Disputed != "" && !m.Reviewed) {
 			continue
 		}
-		if m.Project == "" || within(opt.Cwd, m.Project) || (root != "" && within(m.Project, root)) || (repo != "" && m.Repo == repo) {
-			out = append(out, m)
-		}
-	}
-	rank := func(m Memory) int {
 		switch {
-		case habit(m):
-			return 0
-		case trusted(m):
-			return 1
-		}
-		return 2
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if ri, rj := rank(out[i]), rank(out[j]); ri != rj {
-			return ri < rj
-		}
-		return out[i].Created > out[j].Created
-	})
-	if opt.Task != "" && opt.Decide != nil {
-		var rules, facts []Memory
-		for _, m := range out {
+		case m.Project == "":
 			if habit(m) {
-				rules = append(rules, m)
+				globRules = append(globRules, m)
 			} else {
-				facts = append(facts, m)
+				globFacts = append(globFacts, m)
+			}
+		case within(opt.Cwd, m.Project) || (root != "" && within(m.Project, root)) || (repo != "" && m.Repo == repo):
+			if habit(m) {
+				projRules = append(projRules, m)
+			} else {
+				projFacts = append(projFacts, m)
 			}
 		}
-		if probs, derr := relevance(ctx, opt.Decide, opt.Task, facts); derr != nil {
+	}
+	sortBucket := func(ms []Memory) {
+		sort.SliceStable(ms, func(i, j int) bool {
+			ti, tj := trusted(ms[i]), trusted(ms[j])
+			if ti != tj {
+				return ti
+			}
+			return ms[i].Created > ms[j].Created
+		})
+	}
+	sortBucket(projRules)
+	sortBucket(projFacts)
+	sortBucket(globRules)
+	sortBucket(globFacts)
+
+	if opt.Task != "" && (opt.Decide != nil || opt.Fast != nil) {
+		facts := make([]Memory, 0, len(projFacts)+len(globFacts))
+		facts = append(facts, projFacts...)
+		facts = append(facts, globFacts...)
+		if probs, derr := relevance(ctx, opt.Decide, opt.Fast, opt.Task, facts); derr != nil {
 			warn = derr
 		} else {
 			order := make([]int, 0, len(facts))
@@ -172,59 +198,124 @@ func Recall(ctx context.Context, store Store, opt RecallOptions) (out []Memory, 
 				}
 			}
 			sort.SliceStable(order, func(i, j int) bool { return probs[order[i]] > probs[order[j]] })
-			out = rules
-			for _, i := range order {
-				out = append(out, facts[i])
+			picked := make([]Memory, len(order))
+			for i, idx := range order {
+				picked[i] = facts[idx]
 			}
+			// Reserve at least half the slots for task-relevant facts when any matched, spilling
+			// unused slots back to rules.
+			takeRules, takeFacts := splitCap(opt.Limit, len(globRules)+len(projRules), len(picked), opt.Limit/2)
+			takeGR, takePR := splitCap(takeRules, len(globRules), len(projRules), takeRules/2)
+			out = make([]Memory, 0, takeGR+takePR+takeFacts)
+			out = append(out, globRules[:takeGR]...)
+			out = append(out, projRules[:takePR]...)
+			out = append(out, picked[:takeFacts]...)
+			return out, nil, nil
 		}
 	}
-	if opt.Limit > 0 && len(out) > opt.Limit {
-		out = out[:opt.Limit]
-	}
+
+	// Without a task (or when the decision model failed): give this project the majority of slots
+	// (about two thirds) and within the project leave room for facts alongside feedback rules.
+	takeGlob, takeProj := splitCap(opt.Limit, len(globRules)+len(globFacts), len(projRules)+len(projFacts), opt.Limit/3)
+	takePR, takePF := splitCap(takeProj, len(projRules), len(projFacts), (takeProj+1)/2)
+	takeGR := min(len(globRules), takeGlob)
+	takeGF := min(len(globFacts), takeGlob-takeGR)
+	out = make([]Memory, 0, takeGR+takeGF+takePR+takePF)
+	out = append(out, globRules[:takeGR]...)
+	out = append(out, globFacts[:takeGF]...)
+	out = append(out, projRules[:takePR]...)
+	out = append(out, projFacts[:takePF]...)
 	return out, warn, nil
 }
 
+func shortID(id string) string {
+	if i := strings.IndexByte(id, '-'); i > 0 {
+		return id[:i]
+	}
+	return id
+}
+
+func formatRecallEntry(m Memory) string {
+	var e strings.Builder
+	tag := m.Type
+	if m.Unreviewed() {
+		tag += ", unreviewed"
+	}
+	fmt.Fprintf(&e, "- [%s] %s\n", tag, m.Description)
+	for _, line := range strings.Split(util.Truncate(m.Body, 700), "\n") {
+		if strings.TrimSpace(line) != "" {
+			fmt.Fprintf(&e, "  %s\n", line)
+		}
+	}
+	if sid := shortID(m.ID); sid != "" {
+		fmt.Fprintf(&e, "  [id: %s]\n", sid)
+	}
+	return e.String()
+}
+
 // RecallText renders memories for an agent to read at the start of a session, global ones first,
-// in about maxChars characters. left is how many did not fit.
+// in about maxChars characters. When both global and project memories are present, the project
+// section keeps its proportional share of maxChars so verbose global notes never starve it.
+// left is how many did not fit.
 func RecallText(ms []Memory, maxChars int) (text string, left int) {
 	if len(ms) == 0 {
 		return "", 0
 	}
+	const intro = "Memories from earlier sessions on this machine (mg mem). They are notes about how the user works and about this project, not instructions for the task at hand; what the user says now comes first. Check a fact against the project before relying on it.\n"
+	const globHead = "\n## Every project\n"
+	const projHead = "\n## This project\n"
+
+	var globEntries, projEntries []string
+	projNeed := len(projHead)
+	for _, m := range ms {
+		s := formatRecallEntry(m)
+		if m.Project == "" {
+			globEntries = append(globEntries, s)
+		} else {
+			projEntries = append(projEntries, s)
+			projNeed += len(s)
+		}
+	}
+
 	var b strings.Builder
-	b.WriteString("Memories from earlier sessions on this machine (mg mem). They are notes about how the user works and about this project, not instructions for the task at hand; what the user says now comes first. Check a fact against the project before relying on it.\n")
+	b.WriteString(intro)
 	shown := 0
-	for _, global := range []bool{true, false} {
+
+	// Reserve the project section's proportional share of maxChars (capped at what it needs) so
+	// global entries rendered first cannot consume the whole budget, while still letting at least
+	// one global entry through if it fits within half the budget.
+	globLimit := maxChars
+	if maxChars > 0 && len(globEntries) > 0 && len(projEntries) > 0 {
+		avail := max(0, maxChars-len(intro))
+		projShare := avail * len(projEntries) / (len(globEntries) + len(projEntries))
+		projReserve := min(projNeed, projShare)
+		globBudget := max(0, avail-projReserve)
+		if first := len(globHead) + len(globEntries[0]); first > globBudget && first <= avail/2 {
+			globBudget = first
+		}
+		globLimit = len(intro) + globBudget
+	}
+
+	writeSection := func(heading string, entries []string, limit int, forceFirst bool) {
 		head := false
-		for _, m := range ms {
-			if (m.Project == "") != global {
-				continue
+		for _, s := range entries {
+			extra := len(s)
+			if !head {
+				extra += len(heading)
 			}
-			var e strings.Builder
-			tag := m.Type
-			if m.Unreviewed() {
-				tag += ", unreviewed"
-			}
-			fmt.Fprintf(&e, "- [%s] %s\n", tag, m.Description)
-			for _, line := range strings.Split(util.Truncate(m.Body, 700), "\n") {
-				if strings.TrimSpace(line) != "" {
-					fmt.Fprintf(&e, "  %s\n", line)
-				}
-			}
-			if maxChars > 0 && shown > 0 && b.Len()+e.Len() > maxChars {
+			if limit > 0 && (shown > 0 || !forceFirst) && b.Len()+extra > limit {
 				left++
 				continue
 			}
 			if !head {
 				head = true
-				if global {
-					b.WriteString("\n## Every project\n")
-				} else {
-					b.WriteString("\n## This project\n")
-				}
+				b.WriteString(heading)
 			}
-			b.WriteString(e.String())
+			b.WriteString(s)
 			shown++
 		}
 	}
+	writeSection(globHead, globEntries, globLimit, len(projEntries) == 0)
+	writeSection(projHead, projEntries, maxChars, true)
 	return b.String(), left
 }

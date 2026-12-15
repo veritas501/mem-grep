@@ -40,6 +40,9 @@ const (
 const (
 	maxLeaseFactor = 6
 	touchLines     = 6
+	// graduateConfirmations is how many distinct-day confirmations from independent sessions turn
+	// a project fact out of probation automatically, so active memories need no manual review.
+	graduateConfirmations = 3
 )
 
 // check is one memory a session touches, with the lines to judge it by.
@@ -180,26 +183,78 @@ func dayOf(confirmation string) string {
 	return ""
 }
 
+// hasDay reports whether confirmations already include day.
+func hasDay(confirmations []string, day string) bool {
+	for _, c := range confirmations {
+		if dayOf(c) == day {
+			return true
+		}
+	}
+	return false
+}
+
+// turnContext builds a compact context snippet of the turn containing id ("turn.line"), keeping
+// only user, shell, tool-call and tool-result lines (never assistant prose) around the hit line.
+func turnContext(p Pending, id string) string {
+	var turnIdx, lineIdx int
+	if _, err := fmt.Sscanf(id, "%d.%d", &turnIdx, &lineIdx); err != nil || turnIdx < 1 || turnIdx > len(p.Turns) {
+		return ""
+	}
+	t := p.Turns[turnIdx-1]
+	target := lineIdx - 1
+	var b strings.Builder
+	included := map[int]bool{}
+	add := func(i int) {
+		if i < 0 || i >= len(t.Lines) || included[i] {
+			return
+		}
+		l := t.Lines[i]
+		if l.Role == ir.RoleAssistant || l.Role == ir.RoleMemory {
+			return
+		}
+		included[i] = true
+		prefix := "  "
+		if i == target {
+			prefix = "> "
+		}
+		fmt.Fprintf(&b, "%s%s\n", prefix, util.TruncateMiddle(shown(l), 400))
+	}
+	// Include the user's request at the start of the turn, then the window around the hit line.
+	for i, l := range t.Lines {
+		if l.Role == ir.RoleUser {
+			add(i)
+			break
+		}
+	}
+	for i := max(0, target-3); i <= min(len(t.Lines)-1, target+3); i++ {
+		add(i)
+	}
+	return util.Truncate(strings.TrimSpace(b.String()), 2400)
+}
+
 // verify asks the decision model about the memories a session touches, line by line, and
-// applies what holds up. It returns how many memories were confirmed and disputed, and how many
-// questions it asked.
-func verify(ctx context.Context, p Pending, checks []check, store Store, set Settings, opt PassOptions, logf func(string, ...any)) (confirmed, disputed, asked int, err error) {
+// applies what holds up. Suspected contradictions are double-checked by confirmDecide (the main
+// model when [decide.fast] is configured) with the surrounding turn context at decide.threshold
+// so transient actions do not kill valid memories. Project facts confirmed on at least
+// graduateConfirmations distinct days graduate out of probation automatically.
+func verify(ctx context.Context, p Pending, checks []check, store Store, set Settings, decide, confirmDecide Decider, now time.Time, logf func(string, ...any)) (confirmed, disputed, asked int, err error) {
 	dry := ""
 	if set.Distill.Verify != VerifyOn {
 		dry = "would: "
 	}
+	if confirmDecide == nil {
+		confirmDecide = decide
+	}
 	ref := p.Info.Ref()
-	threshold := set.Decide.Threshold
+	threshold := set.Decide.ForFast().Threshold
+	contradictThreshold := set.Decide.Threshold
 	for _, c := range checks {
 		m := c.memory
 		// the strongest line for each verdict
 		best := map[string]string{}
 		top := map[string]float64{}
 		for _, id := range c.order {
-			if opt.Tick != nil {
-				opt.Tick()
-			}
-			probs, err := judge(ctx, opt.Decide, m, shown(c.lines[id]))
+			probs, err := judge(ctx, decide, m, shown(c.lines[id]))
 			asked++
 			if err != nil {
 				return confirmed, disputed, asked, err
@@ -211,11 +266,25 @@ func verify(ctx context.Context, p Pending, checks []check, store Store, set Set
 			}
 		}
 		verdict := unrelated
-		switch {
-		case top[contradicts] >= threshold: // the costlier mistake is to renew a fact that is gone
-			verdict = contradicts
-		case top[confirms] >= threshold:
-			verdict = confirms
+		verdictProb := 0.0
+		if top[contradicts] >= threshold {
+			id := best[contradicts]
+			line := c.lines[id]
+			p2, cerr := judgeContradiction(ctx, confirmDecide, m, shown(line), turnContext(p, id))
+			asked++
+			if cerr != nil {
+				if ctx.Err() != nil {
+					return confirmed, disputed, asked, ctx.Err()
+				}
+				logf("%s  contradiction check for %s failed, keeping memory: %v", ref, m.ID, cerr)
+			} else if p2 >= contradictThreshold {
+				verdict, verdictProb = contradicts, p2
+			} else {
+				logf("%s  %s suspected contradiction rejected with turn context (%.2f -> %.2f)", ref, m.ID, top[contradicts], p2)
+			}
+		}
+		if verdict == unrelated && top[confirms] >= threshold {
+			verdict, verdictProb = confirms, top[confirms]
 		}
 		if verdict == unrelated {
 			logf("%s  %s is touched by %d lines, none settles it (confirms %.2f, contradicts %.2f)", ref, m.ID, len(c.order), top[confirms], top[contradicts])
@@ -224,11 +293,11 @@ func verify(ctx context.Context, p Pending, checks []check, store Store, set Set
 		id := best[verdict]
 		line := c.lines[id]
 		turn := strings.SplitN(id, ".", 2)[0]
-		day := opt.Now.UTC().Format("2006-01-02")
+		day := now.UTC().Format("2006-01-02")
 		if t, ok := util.ParseTime(line.TS); ok {
 			day = t.UTC().Format("2006-01-02")
 		}
-		by := fmt.Sprintf("%q (%.2f)", util.Truncate(shown(line), 80), top[verdict])
+		by := fmt.Sprintf("%q (%.2f)", util.Truncate(shown(line), 80), verdictProb)
 		switch {
 		case verdict == contradicts:
 			m.Disputed = ref + "#" + turn
@@ -240,14 +309,19 @@ func verify(ctx context.Context, p Pending, checks []check, store Store, set Set
 			m.Expires = ""
 			confirmed++
 			logf("%s  %s%s is confirmed by the user, %s: no longer on probation", ref, dry, m.ID, by)
-		case len(m.Confirmed) > 0 && dayOf(m.Confirmed[len(m.Confirmed)-1]) == day:
+		case hasDay(m.Confirmed, day):
 			logf("%s  %s is confirmed again on %s: counted once a day", ref, m.ID, day)
 			continue
 		default:
 			m.Confirmed = append(m.Confirmed, ref+"#"+turn+"@"+day)
-			m.Expires = opt.Now.Add(lease(time.Duration(set.Distill.TTL), len(m.Confirmed))).UTC().Format(time.RFC3339)
 			confirmed++
-			logf("%s  %s%s is confirmed by %s: live until %s", ref, dry, m.ID, by, localDay(m.Expires))
+			if len(m.Confirmed) >= graduateConfirmations && m.Project != "" && (m.Type == "project" || m.Type == "reference") {
+				m.Expires = ""
+				logf("%s  %s%s is confirmed by %s (%d days): graduated from probation", ref, dry, m.ID, by, len(m.Confirmed))
+			} else {
+				m.Expires = now.Add(lease(time.Duration(set.Distill.TTL), len(m.Confirmed))).UTC().Format(time.RFC3339)
+				logf("%s  %s%s is confirmed by %s: live until %s", ref, dry, m.ID, by, localDay(m.Expires))
+			}
 		}
 		if dry == "" {
 			if err := store.Put(m); err != nil {

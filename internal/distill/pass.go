@@ -71,6 +71,9 @@ type PassOptions struct {
 	Distill  Distiller
 	// Decide is the decision model; nil leaves out what needs one (decide.go).
 	Decide Decider
+	// Fast is a second, faster decision model, or nil: it gives the verdicts on memories on
+	// probation in place of Decide and shortlists the memories a new one is compared with.
+	Fast Decider
 	// Logf reports what the pass did, one event a call (no trailing newline).
 	Logf func(format string, args ...any)
 	// Tick is called between distiller calls (the daemon refreshes its lock there).
@@ -84,9 +87,12 @@ type Report struct {
 	Calls    int // distiller calls
 	// Decisions counts the questions put to the decision model.
 	Decisions int
-	Added     int // memories written (new or replaced)
-	Merged    int // of them, merged into a memory that said the same
-	Promoted  int // of them, made global: the user said it in two projects
+	// Distilling, Deciding and Verifying are the time spent waiting for the distiller, for the
+	// decision model on new memories (scope, duplicates) and for the verdicts on known ones.
+	Distilling, Deciding, Verifying time.Duration
+	Added                           int // memories written (new or replaced)
+	Merged                          int // of them, merged into a memory that said the same
+	Promoted                        int // of them, made global: the user said it in two projects
 	// Confirmed and Disputed count the memories on probation a later session spoke about
 	// (with distill.verify = "log": would have).
 	Confirmed int
@@ -333,14 +339,31 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	if inner := opt.Decide; inner != nil && opt.Tick != nil {
-		// One candidate can cost several questions (its scope, then one for every forty memories
-		// it is compared with), each of them minutes when the model is slow: the lock is
-		// refreshed before every one, not once a candidate.
-		opt.Decide = func(ctx context.Context, state any, questions map[string]Question) (map[string]Answer, error) {
-			opt.Tick()
+	// Every question is timed, and the lock is refreshed before each: one candidate can cost
+	// several (its scope, then one for every forty memories it is compared with), each of them
+	// minutes when the model is slow.
+	timed := func(inner Decider, spent *time.Duration) Decider {
+		if inner == nil {
+			return nil
+		}
+		return func(ctx context.Context, state any, questions map[string]Question) (map[string]Answer, error) {
+			if opt.Tick != nil {
+				opt.Tick()
+			}
+			start := time.Now()
+			defer func() { *spent += time.Since(start) }()
 			return inner(ctx, state, questions)
 		}
+	}
+	// the fast model's time counts for what it was asked for
+	rawDecide := opt.Decide
+	verdicts, shortlister := timed(opt.Fast, &rep.Verifying), timed(opt.Fast, &rep.Deciding)
+	mainVerify := timed(rawDecide, &rep.Verifying)
+	opt.Decide = timed(rawDecide, &rep.Deciding)
+	if opt.Decide == nil {
+		verdicts, shortlister, mainVerify = nil, nil, nil // [decide.fast] alone is refused by the settings
+	} else if verdicts == nil {
+		verdicts = mainVerify
 	}
 	l, err := LoadLedger(store.Home)
 	if err != nil {
@@ -379,7 +402,30 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 			logf("backfill: %d sessions the first pass had marked read are unread again", n)
 		}
 	}
-	pending := FindPending(files, l, opt.Options)
+	pending, unchanged := findPending(files, l, opt.Options)
+	// Sessions touched after their last turn (metadata, compaction) or empty files hold no unread
+	// turns: advance their mtime in the ledger so the daemon does not re-parse them every tick.
+	if len(unchanged) > 0 {
+		dirty := false
+		at := now.UTC().Format(time.RFC3339)
+		for _, u := range unchanged {
+			if m, ok := l.Sessions[u.key]; ok {
+				if u.mtimeMs > m.MtimeMs {
+					m.MtimeMs = u.mtimeMs
+					l.Sessions[u.key] = m
+					dirty = true
+				}
+			} else {
+				l.Sessions[u.key] = Mark{Turns: 0, MtimeMs: u.mtimeMs, At: at}
+				dirty = true
+			}
+		}
+		if dirty {
+			if err := l.Save(); err != nil {
+				return rep, err
+			}
+		}
+	}
 	unreachable := 0 // sessions in a row the distiller gave no answer for
 	// oldest first, so that a later session refines what an earlier one taught
 	for i := len(pending) - 1; i >= 0; i-- {
@@ -388,10 +434,10 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 			return rep, ctx.Err()
 		}
 		rep.Sessions++
-		if set.Distill.Verify != VerifyOff && opt.Decide != nil {
+		if set.Distill.Verify != VerifyOff && verdicts != nil {
 			known, _ := List(store.MemoryDir())
 			if checks := touched(p, known, now); len(checks) > 0 {
-				c, d, asked, err := verify(ctx, p, checks, store, set, opt, logf)
+				c, d, asked, err := verify(ctx, p, checks, store, set, verdicts, mainVerify, opt.Now, logf)
 				rep.Confirmed, rep.Disputed, rep.Decisions = rep.Confirmed+c, rep.Disputed+d, rep.Decisions+asked
 				if ctx.Err() != nil {
 					return rep, ctx.Err()
@@ -422,7 +468,9 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 			}
 			known, _ := List(store.MemoryDir())
 			rep.Calls++
+			asked := time.Now()
 			answer, err := opt.Distill(ctx, systemPrompt, userPrompt(p, e, known))
+			rep.Distilling += time.Since(asked)
 			noAnswer := err != nil
 			var cands []candidate
 			if err == nil {
@@ -478,7 +526,7 @@ func Pass(ctx context.Context, files []ir.SourceFile, store Store, set Settings,
 						rep.Decisions += rescope(ctx, opt.Decide, &m, p, set.Decide.ScopeThreshold, logf)
 					}
 					all, _ := List(store.MemoryDir())
-					t, found, err := findTwin(ctx, opt.Decide, m, all, set.Decide.SameThreshold, now)
+					t, found, err := findTwin(ctx, opt.Decide, shortlister, set.Decide.Floor(), m, all, set.Decide.SameThreshold, now)
 					rep.Decisions++
 					if ctx.Err() != nil {
 						return rep, ctx.Err()

@@ -172,9 +172,21 @@ func conversation(f ir.SourceFile) bool {
 	return f.ParentKey == "" && !f.IsAdvisor && f.Kind != ir.Mem
 }
 
+// settled is a session file FindPending opened and found no unread turns in, so a pass can
+// advance its mtime in the ledger instead of re-parsing it on every tick.
+type settled struct {
+	key     string
+	mtimeMs float64
+}
+
 // FindPending opens the sessions that changed since they were marked and returns those with
 // unprocessed turns, most recent first.
 func FindPending(files []ir.SourceFile, l *Ledger, opt Options) []Pending {
+	out, _ := findPending(files, l, opt)
+	return out
+}
+
+func findPending(files []ir.SourceFile, l *Ledger, opt Options) ([]Pending, []settled) {
 	agents := map[ir.SourceKind]bool{}
 	for _, a := range opt.Agents {
 		agents[a] = true
@@ -200,6 +212,7 @@ func FindPending(files []ir.SourceFile, l *Ledger, opt Options) []Pending {
 		todo = append(todo, f)
 	}
 	results := make([]*Pending, len(todo))
+	unchanged := make([]*settled, len(todo))
 	var wg sync.WaitGroup
 	next := make(chan int)
 	for w := 0; w < runtime.GOMAXPROCS(0); w++ {
@@ -207,8 +220,11 @@ func FindPending(files []ir.SourceFile, l *Ledger, opt Options) []Pending {
 		go func() {
 			defer wg.Done()
 			for i := range next {
-				p, ok := open(todo[i], l.Sessions[todo[i].Key].Turns)
+				p, ok, readable := openSession(todo[i], l.Sessions[todo[i].Key].Turns)
 				if !ok || len(p.Turns) <= p.Done {
+					if readable {
+						unchanged[i] = &settled{key: todo[i].Key, mtimeMs: todo[i].MtimeMs}
+					}
 					continue
 				}
 				if project != "" && !strings.Contains(strings.ToLower(p.Info.Cwd), project) {
@@ -232,19 +248,35 @@ func FindPending(files []ir.SourceFile, l *Ledger, opt Options) []Pending {
 			out = append(out, *p)
 		}
 	}
+	var done []settled
+	for _, u := range unchanged {
+		if u != nil {
+			done = append(done, *u)
+		}
+	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].LastTS > out[j].LastTS })
-	return out
+	return out, done
 }
 
 // open parses a session into a Pending; ok is false for what is not a conversation.
 func open(f ir.SourceFile, done int) (Pending, bool) {
+	p, ok, _ := openSession(f, done)
+	return p, ok
+}
+
+// openSession parses a session; readable is false only when opening failed (transient I/O error),
+// so a pass knows whether an empty or unchanged file may have its mtime recorded in the ledger.
+func openSession(f ir.SourceFile, done int) (Pending, bool, bool) {
 	s, err := sources.Open(f)
-	if err != nil || s == nil || s.SkipReason != "" {
-		return Pending{}, false
+	if err != nil {
+		return Pending{}, false, false
+	}
+	if s == nil || s.SkipReason != "" {
+		return Pending{}, false, true
 	}
 	lines := s.Lines(0)
 	if len(lines) == 0 || lines[0].Role == ir.RoleMemory {
-		return Pending{}, false
+		return Pending{}, false, true
 	}
 	turns := grep.SplitTurns(lines)
 	if done > len(turns) {
@@ -259,7 +291,7 @@ func open(f ir.SourceFile, done int) (Pending, bool) {
 			p.LastTS = t.TS
 		}
 	}
-	return p, true
+	return p, true, true
 }
 
 // OpenRef resolves a reference to a session and its progress.

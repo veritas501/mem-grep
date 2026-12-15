@@ -20,6 +20,8 @@ import (
 // cannot decide and a chat model answers without a number to hold it to:
 //
 //   - does a line of a later session confirm or contradict a memory on probation (verify.go);
+//     a second, faster model can give these verdicts (decide.fast), and shortlist the memories
+//     below for the first;
 //   - does a new memory state what one in the store already states (a pass merges such
 //     memories; what the user said in two projects becomes global);
 //   - does a fact the user stated hold on the whole machine or in one project;
@@ -98,6 +100,14 @@ func HTTPDecider(e Endpoint) Decider {
 	}
 }
 
+// FastDecider calls the fast model of an endpoint; nil when the settings name none.
+func FastDecider(e Endpoint) Decider {
+	if e.Fast == nil {
+		return nil
+	}
+	return HTTPDecider(e.ForFast())
+}
+
 // post sends one request; retry says whether a failure may pass (no connection, a 5xx status).
 func post(ctx context.Context, client *http.Client, e Endpoint, body []byte, answer any) (retry bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL, bytes.NewReader(body))
@@ -149,6 +159,15 @@ var verdictQuestion = Question{
 	},
 }
 
+var contradictQuestion = Question{
+	Type:         "choice",
+	Instructions: "The state holds a remembered fact about a software project, a line from a later session that looked like a contradiction, and the other user/tool lines of that turn. Does the turn genuinely prove that the remembered fact is now wrong or obsolete?",
+	Criteria: map[string]string{
+		contradicts: "The turn proves the fact has permanently changed or is false: a different host, path, tool, database or config has replaced what the fact states, or the thing was genuinely removed.",
+		unrelated:   "The turn does NOT prove the fact is gone: stopping or restarting a container/service, using one alternative among several, a one-off override for a single test, checking a different path, or a transient action.",
+	},
+}
+
 // judge asks what one line of a later session shows about a memory.
 func judge(ctx context.Context, decide Decider, m Memory, line string) (map[string]float64, error) {
 	answers, err := decide(ctx, map[string]string{"remembered_fact": fact(m), "later_line": line}, map[string]Question{"verdict": verdictQuestion})
@@ -156,6 +175,16 @@ func judge(ctx context.Context, decide Decider, m Memory, line string) (map[stri
 		return nil, err
 	}
 	return answers["verdict"].Probabilities, nil
+}
+
+// judgeContradiction double-checks a suspected contradiction with the surrounding non-assistant
+// lines of the turn so transient actions (restarts, temporary overrides) do not kill valid facts.
+func judgeContradiction(ctx context.Context, decide Decider, m Memory, line, turnCtx string) (float64, error) {
+	answers, err := decide(ctx, map[string]string{"remembered_fact": fact(m), "later_line": line, "turn_context": turnCtx}, map[string]Question{"verdict": contradictQuestion})
+	if err != nil {
+		return 0, err
+	}
+	return answers["verdict"].Probabilities[contradicts], nil
 }
 
 const everywhereOption = "everywhere"
@@ -183,35 +212,79 @@ const (
 	// sameOptions bounds the memories one question lists: the model reads all of them for every
 	// answer, and a longer list is slower than two shorter ones.
 	sameOptions = 40
+	// shortlist is how many memories the fast model leaves for the decision model to choose
+	// from. On real stores the memory that says the same was the fast model's first choice in
+	// 15 of 16 cases; eight leave room for the one it ranks lower.
+	shortlist = 8
 )
 
-// sameAs looks among others for the memory that states what m states. It returns its index and
-// the probability, or -1. Each question lists some of the memories by name and description, and
-// "none".
-func sameAs(ctx context.Context, decide Decider, m Memory, others []Memory) (int, float64, error) {
-	best, bestP := -1, 0.0
-	for start := 0; start < len(others); start += sameOptions {
-		part := others[start:min(start+sameOptions, len(others))]
+// sameAmong asks which of the listed memories states what m states: the probability for each,
+// by its index in others. A question lists up to sameOptions memories by name and description,
+// and "none".
+func sameAmong(ctx context.Context, decide Decider, m Memory, others []Memory, list []int) (map[int]float64, error) {
+	out := map[int]float64{}
+	for start := 0; start < len(list); start += sameOptions {
 		criteria := map[string]string{noneOption: "No listed memory states this fact."}
 		index := map[string]int{}
-		for i, k := range part {
+		for _, i := range list[start:min(start+sameOptions, len(list))] {
+			k := others[i]
 			key := k.Name
 			for n := 2; criteria[key] != ""; n++ { // the same name in two projects
 				key = fmt.Sprintf("%s#%d", k.Name, n)
 			}
 			criteria[key] = k.Description
-			index[key] = start + i
+			index[key] = i
 		}
 		q := Question{Type: "choice", Criteria: criteria,
 			Instructions: "The state is a new note. Which listed memory states the same fact as the note? Choose none when no listed memory states that fact, even if some share its subject."}
 		answers, err := decide(ctx, map[string]string{"new_note": fact(m)}, map[string]Question{"same": q})
 		if err != nil {
-			return -1, 0, err
+			return nil, err
 		}
 		for key, p := range answers["same"].Probabilities {
-			if i, ok := index[key]; ok && p > bestP {
-				best, bestP = i, p
+			if i, ok := index[key]; ok {
+				out[i] = p
 			}
+		}
+	}
+	return out, nil
+}
+
+// sameAs looks among others for the memory that states what m states. It returns its index and
+// the probability, or -1.
+//
+// The decision model reads every listed memory for its answer, so a store of some hundred
+// memories costs it minutes for each new one. With a fast model (decide.fast) that one reads the
+// whole list first. When it gives no memory a probability of floor or more, none says the same,
+// which is the case for most new memories, and the decision model is not asked; otherwise the
+// decision model chooses among the few the fast one ranks highest. That two memories say the
+// same is always the decision model's verdict; a duplicate the fast one overlooks stays a
+// duplicate in the store, and no memory is lost for it. A fast model that fails is done without.
+func sameAs(ctx context.Context, decide, fast Decider, floor float64, m Memory, others []Memory) (int, float64, error) {
+	list := make([]int, len(others))
+	for i := range list {
+		list[i] = i
+	}
+	if fast != nil {
+		if probs, err := sameAmong(ctx, fast, m, others, list); err == nil {
+			sort.SliceStable(list, func(a, b int) bool { return probs[list[a]] > probs[list[b]] })
+			if len(list) > 0 && probs[list[0]] < floor {
+				return -1, 0, nil
+			}
+			list = list[:min(shortlist, len(list))]
+			sort.Ints(list) // in scope first, as the caller ordered them
+		} else if ctx.Err() != nil {
+			return -1, 0, ctx.Err()
+		}
+	}
+	probs, err := sameAmong(ctx, decide, m, others, list)
+	if err != nil {
+		return -1, 0, err
+	}
+	best, bestP := -1, 0.0
+	for _, i := range list {
+		if probs[i] > bestP {
+			best, bestP = i, probs[i]
 		}
 	}
 	return best, bestP, nil
@@ -234,10 +307,10 @@ func habit(m Memory) bool { return (m.Type == "user" || m.Type == "feedback") &&
 // when there is none to compare with. In m's own project
 // or among the global ones that is a duplicate; in another project it counts only when both are
 // the user's habits, and then promotes. A memory of the same id is not a twin: merge handles it.
-func findTwin(ctx context.Context, decide Decider, m Memory, known []Memory, threshold float64, now time.Time) (twin, bool, error) {
+func findTwin(ctx context.Context, decide, fast Decider, floor float64, m Memory, known []Memory, threshold float64, now time.Time) (twin, bool, error) {
 	var others []Memory
 	for _, k := range known {
-		if k.ID == m.ID || (k.Unreviewed() && k.Expired(now)) {
+		if k.ID == m.ID || (k.Unreviewed() && k.Expired(now)) || (k.Disputed != "" && !k.Reviewed) {
 			continue
 		}
 		if k.Project != m.Project && k.Project != "" && (m.Project == "" || !habit(k) || !habit(m)) {
@@ -251,7 +324,7 @@ func findTwin(ctx context.Context, decide Decider, m Memory, known []Memory, thr
 	// in scope first: when a list is cut into several questions, a duplicate beats a promotion
 	inScope := func(k Memory) bool { return k.Project == m.Project || k.Project == "" }
 	sort.SliceStable(others, func(i, j int) bool { return inScope(others[i]) && !inScope(others[j]) })
-	i, p, err := sameAs(ctx, decide, m, others)
+	i, p, err := sameAs(ctx, decide, fast, floor, m, others)
 	if err != nil || i < 0 {
 		return twin{}, false, err
 	}
@@ -259,27 +332,143 @@ func findTwin(ctx context.Context, decide Decider, m Memory, known []Memory, thr
 	return twin{old: k, p: p, same: p >= threshold, promote: k.Project != m.Project && k.Project != ""}, true, nil
 }
 
-// relevance asks, for each memory, how likely it matters for a task.
-func relevance(ctx context.Context, decide Decider, task string, ms []Memory) ([]float64, error) {
-	out := make([]float64, len(ms))
-	// one request for a handful of memories: the server runs their questions together
-	const batch = 16
-	for start := 0; start < len(ms); start += batch {
+const relevanceBatch = 16
+
+// relevantAmong asks which of the listed memories matter most for a task, forty at a time, using
+// a choice question so a fast model can shortlist a large store in seconds instead of running
+// hundreds of noul questions on the main model.
+func relevantAmong(ctx context.Context, decide Decider, task string, ms []Memory, list []int) (map[int]float64, error) {
+	out := map[int]float64{}
+	state := map[string]string{"task": util.Truncate(task, 2000)}
+	for start := 0; start < len(list); start += sameOptions {
+		criteria := map[string]string{noneOption: "No listed note matters for this task."}
+		index := map[string]int{}
+		for _, i := range list[start:min(start+sameOptions, len(list))] {
+			k := ms[i]
+			key := k.Name
+			for n := 2; criteria[key] != ""; n++ {
+				key = fmt.Sprintf("%s#%d", k.Name, n)
+			}
+			criteria[key] = k.Description
+			index[key] = i
+		}
+		q := Question{Type: "choice", Criteria: criteria,
+			Instructions: "The state is a task an assistant is about to do. Which listed note matters most for doing this task or avoiding a mistake? Choose none if no listed note matters."}
+		answers, err := decide(ctx, state, map[string]Question{"pick": q})
+		if err != nil {
+			return nil, err
+		}
+		for key, p := range answers["pick"].Probabilities {
+			if i, ok := index[key]; ok {
+				out[i] = p
+			}
+		}
+	}
+	return out, nil
+}
+
+// shortlistForTask reduces list to at most limit indices using choice questions on fast (falling
+// back to decide on error). When list already fits, no model call is made.
+func shortlistForTask(ctx context.Context, decide, fast Decider, task string, ms []Memory, list []int, limit int) ([]int, error) {
+	if len(list) <= limit {
+		return list, nil
+	}
+	var probs map[int]float64
+	var err error
+	if fast != nil {
+		if probs, err = relevantAmong(ctx, fast, task, ms, list); err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	if probs == nil {
+		if decide == nil {
+			return nil, err
+		}
+		if probs, err = relevantAmong(ctx, decide, task, ms, list); err != nil {
+			return nil, err
+		}
+	}
+	picked := append([]int(nil), list...)
+	sort.SliceStable(picked, func(a, b int) bool { return probs[picked[a]] > probs[picked[b]] })
+	return picked[:limit], nil
+}
+
+// scoreNoul asks, for each memory named by indices, how likely it matters for a task.
+func scoreNoul(ctx context.Context, decide Decider, task string, ms []Memory, indices []int) (map[int]float64, error) {
+	out := map[int]float64{}
+	state := map[string]string{"task": util.Truncate(task, 2000)}
+	for start := 0; start < len(indices); start += relevanceBatch {
 		questions := map[string]Question{}
-		for i := start; i < min(start+batch, len(ms)); i++ {
+		for _, i := range indices[start:min(start+relevanceBatch, len(indices))] {
 			questions[fmt.Sprintf("m%d", i)] = Question{Type: "noul",
 				Instructions: "Would an assistant about to do the task in the state do it differently, or avoid a mistake, by knowing this note? Note: " + fact(ms[i])}
 		}
-		answers, err := decide(ctx, map[string]string{"task": util.Truncate(task, 2000)}, questions)
+		answers, err := decide(ctx, state, questions)
 		if err != nil {
 			return nil, err
 		}
 		for key, a := range answers {
 			var i int
-			if _, err := fmt.Sscanf(key, "m%d", &i); err == nil && i >= 0 && i < len(out) {
+			if _, err := fmt.Sscanf(key, "m%d", &i); err == nil && i >= 0 && i < len(ms) {
 				out[i] = a.Noul
 			}
 		}
+	}
+	return out, nil
+}
+
+// relevance asks, for each memory, how likely it matters for a task. When there are more facts
+// than one noul batch holds, a choice pass shortlists project and global memories separately so
+// neither crowds out the other, and only the shortlist is scored with noul. Fast is preferred when
+// configured and falls back to decide on error.
+func relevance(ctx context.Context, decide, fast Decider, task string, ms []Memory) ([]float64, error) {
+	out := make([]float64, len(ms))
+	if len(ms) == 0 {
+		return out, nil
+	}
+	var indices []int
+	if len(ms) <= relevanceBatch {
+		indices = make([]int, len(ms))
+		for i := range indices {
+			indices[i] = i
+		}
+	} else {
+		var proj, glob []int
+		for i, m := range ms {
+			if m.Project != "" {
+				proj = append(proj, i)
+			} else {
+				glob = append(glob, i)
+			}
+		}
+		projCap, globCap := splitCap(relevanceBatch, len(proj), len(glob), relevanceBatch/2)
+		pPick, err := shortlistForTask(ctx, decide, fast, task, ms, proj, projCap)
+		if err != nil {
+			return nil, err
+		}
+		gPick, err := shortlistForTask(ctx, decide, fast, task, ms, glob, globCap)
+		if err != nil {
+			return nil, err
+		}
+		indices = append(pPick, gPick...)
+	}
+	var scores map[int]float64
+	var err error
+	if fast != nil {
+		if scores, err = scoreNoul(ctx, fast, task, ms, indices); err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	if scores == nil {
+		if decide == nil {
+			return nil, err
+		}
+		if scores, err = scoreNoul(ctx, decide, task, ms, indices); err != nil {
+			return nil, err
+		}
+	}
+	for i, p := range scores {
+		out[i] = p
 	}
 	return out, nil
 }

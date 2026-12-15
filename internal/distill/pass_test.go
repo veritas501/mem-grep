@@ -1,7 +1,10 @@
 package distill
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -149,5 +152,250 @@ func TestProving(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("line %d (%s): %v, want %v", i, lines[i].Text, got[i], want[i])
 		}
+	}
+}
+
+// Many global habits must not crowd out this project's memories or task-relevant facts, and
+// RecallText must keep room for this project when maxChars is tight.
+func TestRecallBalanceAndTask(t *testing.T) {
+	store := Store{Home: t.TempDir()}
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	put := func(m Memory) {
+		t.Helper()
+		m.Origin = "auto"
+		m.Evidence = []string{"omp:a#1"}
+		if err := m.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 20 newer global feedback habits
+	for i := 0; i < 20; i++ {
+		put(Memory{
+			Name:        fmt.Sprintf("global-rule-%02d", i),
+			Type:        "feedback",
+			Description: fmt.Sprintf("global habit number %02d for every project", i),
+			Body:        strings.Repeat("global rule body text ", 20),
+			Created:     now.Add(-time.Duration(i) * time.Minute).Format(time.RFC3339),
+		})
+	}
+	// 6 older project feedback habits and 6 project reference facts
+	for i := 0; i < 6; i++ {
+		put(Memory{
+			Name:        fmt.Sprintf("proj-rule-%02d", i),
+			Type:        "feedback",
+			Project:     "/work/app",
+			Description: fmt.Sprintf("project feedback rule %02d for app", i),
+			Body:        "Apply this rule in /work/app.",
+			Created:     now.Add(-time.Duration(24+i) * time.Hour).Format(time.RFC3339),
+		})
+		put(Memory{
+			Name:        fmt.Sprintf("proj-fact-%02d", i),
+			Type:        "reference",
+			Project:     "/work/app",
+			Description: fmt.Sprintf("project reference fact %02d about app", i),
+			Body:        fmt.Sprintf("Detailed reference fact %02d about /work/app.", i),
+			Created:     now.Add(-time.Duration(24+i) * time.Hour).Format(time.RFC3339),
+		})
+	}
+
+	ms, warn, err := Recall(context.Background(), store, RecallOptions{Cwd: "/work/app", Limit: 12, Now: now})
+	if err != nil || warn != nil || len(ms) != 12 {
+		t.Fatalf("recall: len=%d warn=%v err=%v", len(ms), warn, err)
+	}
+	var nGlob, nProjRule, nProjFact int
+	for _, m := range ms {
+		switch {
+		case m.Project == "":
+			nGlob++
+		case habit(m):
+			nProjRule++
+		default:
+			nProjFact++
+		}
+	}
+	if nGlob != 4 || nProjRule != 4 || nProjFact != 4 {
+		t.Fatalf("want 4 global, 4 project rules, 4 project facts; got %d, %d, %d", nGlob, nProjRule, nProjFact)
+	}
+
+	// RecallText with tight maxChars still renders This project alongside Every project and includes short IDs
+	text, left := RecallText(ms, 1500)
+	if !strings.Contains(text, "## Every project") || !strings.Contains(text, "## This project") || !strings.Contains(text, "[id: ") || left == 0 {
+		t.Fatalf("RecallText tight budget (left=%d):\n%s", left, text)
+	}
+
+	// With --task, relevant facts are not truncated away by 20 global habits
+	dec := func(_ context.Context, _ any, qs map[string]Question) (map[string]Answer, error) {
+		ans := map[string]Answer{}
+		for k, q := range qs {
+			p := 0.05
+			if strings.Contains(q.Instructions, "project reference fact 02") || strings.Contains(q.Instructions, "project reference fact 04") {
+				p = 0.95
+			}
+			ans[k] = Answer{Noul: p}
+		}
+		return ans, nil
+	}
+	ms, warn, err = Recall(context.Background(), store, RecallOptions{Cwd: "/work/app", Task: "check app facts", Decide: dec, Threshold: 0.5, Limit: 12, Now: now})
+	if err != nil || warn != nil {
+		t.Fatalf("recall --task: warn=%v err=%v", warn, err)
+	}
+	found02, found04 := false, false
+	for _, m := range ms {
+		if m.Name == "proj-fact-02" {
+			found02 = true
+		}
+		if m.Name == "proj-fact-04" {
+			found04 = true
+		}
+	}
+	if !found02 || !found04 {
+		t.Fatalf("task-relevant facts crowded out: found02=%v found04=%v, got %d memories", found02, found04, len(ms))
+	}
+}
+
+// A processed session whose file mtime advances without adding turns must have its mtime updated
+// in the ledger during Pass so subsequent ticks do not re-open and re-parse it.
+func TestPassAdvancesUnchangedMtime(t *testing.T) {
+	home := t.TempDir()
+	dir := t.TempDir()
+	sessPath := filepath.Join(dir, "s1.jsonl")
+	emptyPath := filepath.Join(dir, "empty.jsonl")
+	content := "{\"type\":\"session\",\"id\":\"s1\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"cwd\":\"/work/app\"}\n" +
+		"{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"2026-12-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n" +
+		"{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"timestamp\":\"2026-12-01T00:00:02Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n"
+	if err := os.WriteFile(sessPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(emptyPath, []byte("{\"type\":\"session\",\"id\":\"e1\",\"timestamp\":\"2026-12-01T00:00:00Z\",\"cwd\":\"/work/app\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t1 := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	now := t2.Add(time.Hour)
+
+	l := &Ledger{path: filepath.Join(home, "ledger.json"), Started: t1.Format(time.RFC3339), Sessions: map[string]Mark{
+		sessPath: {Turns: 1, MtimeMs: float64(t1.UnixNano()) / 1e6, At: t1.Format(time.RFC3339)},
+	}}
+	if err := l.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	files := []ir.SourceFile{
+		{Kind: ir.OMP, Path: sessPath, Key: sessPath, MtimeMs: float64(t2.UnixNano()) / 1e6},
+		{Kind: ir.OMP, Path: emptyPath, Key: emptyPath, MtimeMs: float64(t2.UnixNano()) / 1e6},
+	}
+	set, err := LoadSettings(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Pass(context.Background(), files, Store{Home: home}, set, PassOptions{Options: Options{Idle: 10 * time.Minute, Now: now}}); err != nil {
+		t.Fatal(err)
+	}
+
+	l2, err := LoadLedger(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := l2.Sessions[sessPath].MtimeMs, float64(t2.UnixNano())/1e6; got != want {
+		t.Fatalf("sessPath mtime not advanced: got %v, want %v", got, want)
+	}
+	if got, want := l2.Sessions[emptyPath].MtimeMs, float64(t2.UnixNano())/1e6; got != want {
+		t.Fatalf("emptyPath mtime not recorded: got %v, want %v", got, want)
+	}
+	pending, unchanged := findPending(files, l2, Options{Idle: 10 * time.Minute, Now: now})
+	if len(pending) != 0 || len(unchanged) != 0 {
+		t.Fatalf("next tick should open 0 files: pending=%d unchanged=%d", len(pending), len(unchanged))
+	}
+}
+
+// Suspected contradictions from the fast model are double-checked by the main model with turn
+// context (never assistant prose), and project facts graduate from probation after three distinct
+// days of independent confirmations.
+func TestVerifyTwoStageAndGraduation(t *testing.T) {
+	store := Store{Home: t.TempDir()}
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	set := Settings{
+		Distill: DistillSettings{TTL: Duration(30 * 24 * time.Hour), Verify: VerifyOn},
+		Decide:  Endpoint{Threshold: 0.9, Fast: &FastEndpoint{Threshold: 0.85}},
+	}
+	yes := true
+	p := Pending{
+		Info: grep.SessionInfo{Agent: ir.OMP, ID: "01a20000-1111", Cwd: "/work/app"},
+		Turns: []grep.Turn{
+			turn(1,
+				user("restart sysapp-monitor-pg and check postgres"),
+				agent("ASSISTANT: restarting sysapp-monitor-pg now"),
+				ir.Line{Role: ir.RoleTool, TS: "2026-12-15T00:00:01Z", Text: "  → bash(command=docker stop sysapp-monitor-pg && docker start sysapp-monitor-pg)"},
+				ir.Line{Role: ir.RoleResult, TS: "2026-12-15T00:00:02Z", Success: &yes, Text: "  ✓ bash: Container sysapp-monitor-pg Stopping ⏎ Container sysapp-monitor-pg Started"},
+			),
+		},
+	}
+
+	// 1. False-positive contradiction from fast model is rejected by main model with turn context,
+	//    and memory graduates on its 3rd distinct-day confirmation.
+	m := Memory{
+		ID:          "11111111-pg-container",
+		Name:        "pg-container",
+		Description: "Postgres runs in docker container sysapp-monitor-pg",
+		Type:        "reference",
+		Project:     "/work/app",
+		Evidence:    []string{"omp:00000000-0001#1"},
+		Created:     "2026-12-01T00:00:00Z",
+		Origin:      "auto",
+		Expires:     "2027-01-01T00:00:00Z",
+		Anchors:     []string{"sysapp-monitor-pg", "docker"},
+		Confirmed:   []string{"omp:00000000-0002#1@2026-12-03", "omp:00000000-0003#1@2026-12-09"},
+		Body:        "The database runs in docker container sysapp-monitor-pg.",
+	}
+	if err := store.Put(m); err != nil {
+		t.Fatal(err)
+	}
+	checks := touched(p, []Memory{m}, now)
+	if len(checks) != 1 {
+		t.Fatalf("want 1 check, got %d", len(checks))
+	}
+	fast := func(_ context.Context, state any, _ map[string]Question) (map[string]Answer, error) {
+		line := state.(map[string]string)["later_line"]
+		if strings.Contains(line, "Stopping") {
+			return map[string]Answer{"verdict": {Probabilities: map[string]float64{"contradicts": 0.92, "confirms": 0.02, "unrelated": 0.06}}}, nil
+		}
+		return map[string]Answer{"verdict": {Probabilities: map[string]float64{"confirms": 0.90, "contradicts": 0.01, "unrelated": 0.09}}}, nil
+	}
+	var sawTurnCtx string
+	mainReject := func(_ context.Context, state any, _ map[string]Question) (map[string]Answer, error) {
+		sawTurnCtx = state.(map[string]string)["turn_context"]
+		return map[string]Answer{"verdict": {Probabilities: map[string]float64{"contradicts": 0.10, "unrelated": 0.90}}}, nil
+	}
+	confirmed, disputed, _, err := verify(context.Background(), p, checks, store, set, fast, mainReject, now, func(string, ...any) {})
+	if err != nil || confirmed != 1 || disputed != 0 {
+		t.Fatalf("reject+graduate: err=%v confirmed=%d disputed=%d", err, confirmed, disputed)
+	}
+	if !strings.Contains(sawTurnCtx, "restart sysapp-monitor-pg") || strings.Contains(sawTurnCtx, "ASSISTANT:") {
+		t.Fatalf("turn_context should include user/tool lines and never assistant prose:\n%s", sawTurnCtx)
+	}
+	got, ok := store.Get(m.ID)
+	if !ok || got.Disputed != "" || got.Expires != "" || len(got.Confirmed) != 3 {
+		t.Fatalf("expected graduated, non-disputed memory: %+v", got)
+	}
+
+	// 2. Genuine contradiction confirmed by main model at >= 0.90 disputes the memory.
+	m2 := m
+	m2.ID, m2.Name, m2.Confirmed = "22222222-pg-old", "pg-old", nil
+	if err := store.Put(m2); err != nil {
+		t.Fatal(err)
+	}
+	checks2 := touched(p, []Memory{m2}, now)
+	mainConfirm := func(_ context.Context, _ any, _ map[string]Question) (map[string]Answer, error) {
+		return map[string]Answer{"verdict": {Probabilities: map[string]float64{"contradicts": 0.95, "unrelated": 0.05}}}, nil
+	}
+	confirmed, disputed, _, err = verify(context.Background(), p, checks2, store, set, fast, mainConfirm, now, func(string, ...any) {})
+	if err != nil || confirmed != 0 || disputed != 1 {
+		t.Fatalf("real contradict: err=%v confirmed=%d disputed=%d", err, confirmed, disputed)
+	}
+	if got2, _ := store.Get(m2.ID); got2.Disputed == "" {
+		t.Fatalf("expected disputed memory: %+v", got2)
 	}
 }

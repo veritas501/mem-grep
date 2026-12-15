@@ -35,6 +35,12 @@ import (
 //	same_threshold = 0.9             # … from which two memories say the same
 //	scope_threshold = 0.7            # … from which a fact holds on the whole machine
 //	timeout = "5m"                   # how long one request may take before it is tried again
+//
+//	[decide.fast]                    # optional: a second, faster model. It gives the verdicts
+//	url = "http://host:8060/v1/systemone"   # on memories and shortlists the store for [decide]
+//	threshold = 0.85                 # for its verdicts: a smaller model is less sure when right
+//	same_floor = 0.1                 # no memory it gives this much says the same: [decide] is not asked
+//	# model, api_key, api_key_env, timeout: those of [decide] unless given here
 type Settings struct {
 	Distill DistillSettings `toml:"distill"`
 	Daemon  DaemonSettings  `toml:"daemon"`
@@ -88,6 +94,65 @@ type Endpoint struct {
 	// question a pass asks (forty memories to choose from) took a 27B model on an M4 about half a
 	// minute, about a minute with another model busy beside it.
 	Timeout Duration `toml:"timeout"`
+	// Fast is a second, faster model. A pass asks most of its questions about lines that touch
+	// memories on probation (verify.go), and reads the whole store for every new memory to find
+	// one that says the same: the fast model gives those verdicts, which only move leases, and
+	// shortlists the store for the model above, which still decides on duplicates and scope.
+	Fast *FastEndpoint `toml:"fast"`
+}
+
+// FastEndpoint is the fast model: what is left empty is that of [decide]. Threshold is the
+// probability from which its verdict on a memory counts.
+type FastEndpoint struct {
+	URL       string   `toml:"url"`
+	Model     string   `toml:"model"`
+	APIKey    string   `toml:"api_key"`
+	APIKeyEnv string   `toml:"api_key_env"`
+	Threshold float64  `toml:"threshold"`
+	Timeout   Duration `toml:"timeout"`
+	// SameFloor: when the fast model gives no memory of the store this probability of saying
+	// what a new one says, none does, and the decision model is not asked. See Floor.
+	SameFloor *float64 `toml:"same_floor"`
+}
+
+// Floor is same_floor, 0.1 unless the settings say otherwise; 0 always asks the decision model.
+// Forty real memories, each looked for by its body alone in the store with and without itself:
+// pplx-decider-flash-v1.3 gave the memory that said the same 0.61 at least (0.98 and more for 32),
+// always more than any other, and the best of the others less than 0.1 for 25. A body is easier
+// to match to its own description than a real restatement, hence a floor well below 0.61.
+func (e Endpoint) Floor() float64 {
+	if e.Fast == nil {
+		return 0
+	}
+	if e.Fast.SameFloor == nil {
+		return 0.1
+	}
+	return *e.Fast.SameFloor
+}
+
+// ForFast is the endpoint of the fast model: this one, with what [decide.fast] says instead.
+func (e Endpoint) ForFast() Endpoint {
+	v := e.Fast
+	e.Fast = nil
+	if v == nil {
+		return e
+	}
+	if v.URL != "" {
+		// another server: the model name of the first means nothing to it
+		e.URL, e.Model = v.URL, v.Model
+	} else if v.Model != "" {
+		e.Model = v.Model
+	}
+	if v.APIKey != "" || v.APIKeyEnv != "" {
+		e.APIKey, e.APIKeyEnv = v.APIKey, v.APIKeyEnv
+	}
+	if v.Threshold != 0 {
+		e.Threshold = v.Threshold
+	}
+	if v.Timeout != 0 {
+		e.Timeout = v.Timeout
+	}
+	return e
 }
 
 // Configured reports whether the endpoint can be called.
@@ -174,14 +239,23 @@ func LoadSettings(home string) (Settings, error) {
 	if v := s.Distill.Verify; v != VerifyOff && v != VerifyLog && v != VerifyOn {
 		return s, fmt.Errorf("%s: distill.verify is %q: use off, log or on", path, v)
 	}
-	for name, t := range map[string]float64{"threshold": s.Decide.Threshold, "same_threshold": s.Decide.SameThreshold, "scope_threshold": s.Decide.ScopeThreshold} {
+	v := s.Decide.ForFast()
+	for name, t := range map[string]float64{"threshold": s.Decide.Threshold, "same_threshold": s.Decide.SameThreshold, "scope_threshold": s.Decide.ScopeThreshold, "fast.threshold": v.Threshold} {
 		if t <= 0.5 || t >= 1 {
 			return s, fmt.Errorf("%s: decide.%s must be above 0.5 and below 1", path, name)
 		}
 	}
-	if t := time.Duration(s.Decide.Timeout); t < 10*time.Second || t > 8*time.Minute {
-		// three tries of more than eight minutes outlast the lock of a pass (lock.go: staleAfter)
-		return s, fmt.Errorf("%s: decide.timeout must be between 10s and 8m", path)
+	for name, t := range map[string]Duration{"timeout": s.Decide.Timeout, "fast.timeout": v.Timeout} {
+		if t := time.Duration(t); t < 10*time.Second || t > 8*time.Minute {
+			// three tries of more than eight minutes outlast the lock of a pass (lock.go: staleAfter)
+			return s, fmt.Errorf("%s: decide.%s must be between 10s and 8m", path, name)
+		}
+	}
+	if f := s.Decide.Floor(); f < 0 || f > 0.5 {
+		return s, fmt.Errorf("%s: decide.fast.same_floor must be between 0 and 0.5", path)
+	}
+	if s.Decide.Fast != nil && !s.Decide.Configured() {
+		return s, fmt.Errorf("%s: [decide.fast] needs decide.url: the other questions of a pass go there", path)
 	}
 	if s.Distill.MaxChars < 2000 {
 		return s, fmt.Errorf("%s: distill.max_chars must be at least 2000", path)

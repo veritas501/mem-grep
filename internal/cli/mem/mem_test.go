@@ -566,7 +566,7 @@ func TestDuplicatesAndPromotion(t *testing.T) {
 	old := seed("/home/dev/projects/shop-api")
 	out, code := run(t, "", "run", "--backfill", "2020-01-01")
 	if code != 0 || !strings.Contains(out, "+ "+old+"  [feedback]  /home/dev/projects/shop-api  (live, merged: says the same as "+old+" (0.97))") ||
-		!strings.Contains(out, "4 memories written") || !strings.Contains(out, " decisions\n") ||
+		!strings.Contains(out, "4 memories written") || !strings.Contains(out, " decisions") ||
 		// every decision is reported with its probability, also when nothing follows from it
 		!strings.Contains(out, `"writes-chinese" keeps its scope: it holds everywhere with 0.95`) {
 		t.Fatalf("run: exit %d\n%s", code, out)
@@ -1114,4 +1114,72 @@ func runMg(t *testing.T, args ...string) (string, int) {
 		return out.String() + "ERROR: " + err.Error(), 2
 	}
 	return out.String(), 0
+}
+
+// With [decide.fast] the verdicts on memories come from the fast model, with its own threshold;
+// everything else a pass asks still goes to [decide].
+func TestVerifyModel(t *testing.T) {
+	_, home := world(t)
+	distiller(t, home, "[]")
+	asked := decideServer(t, home)
+	var verdicts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			http.Error(w, "no key", http.StatusUnauthorized)
+			return
+		}
+		verdicts = append(verdicts, string(body))
+		// a smaller model: right, and less sure of it
+		_, _ = io.WriteString(w, `{"answers":{"verdict":{"probabilities":{"confirms":0.82,"contradicts":0.03,"unrelated":0.15}}}}`)
+	}))
+	t.Cleanup(srv.Close)
+	config := filepath.Join(home, "config.toml")
+	cfg, _ := os.ReadFile(config)
+	write := func(extra string) {
+		if err := os.WriteFile(config, append(append([]byte{}, cfg...), []byte(extra)...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(home, "memories"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	soon := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	text := "---\nname: test-count\ndescription: \"a fact about the shop's tests\"\ntype: reference\nproject: \"/home/dev/projects/shop-api\"\nevidence: [omp:ffffffff-0000#1]\ncreated: 2026-11-01T00:00:00Z\norigin: auto\nexpires: " + soon +
+		"\nanchors: [\"42 passed\", \"Done in\"]\n---\n\nThe order suite has 42 tests; a run prints 42 passed and Done in a few seconds.\n"
+	if err := os.WriteFile(filepath.Join(home, "memories", "00000000-test-count.md"), []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 0.82 would not reach the threshold of [decide], 0.9: this model has its own
+	write("\n[decide.fast]\nurl = \"" + srv.URL + "/v1/systemone\"\nthreshold = 0.8\n")
+	out, code := run(t, "", "run", "--backfill", "2020-01-01")
+	if code != 0 || !strings.Contains(out, `would: 00000000-test-count is confirmed by "`) || !strings.Contains(out, `" (0.82): live until `) {
+		t.Fatalf("run: exit %d\n%s", code, out)
+	}
+	if len(verdicts) == 0 || strings.Contains(strings.Join(*asked, "\n"), "remembered_fact") {
+		t.Fatalf("the verdicts went to the wrong model: %d to [decide.fast]\n%s", len(verdicts), strings.Join(*asked, "\n"))
+	}
+	for _, body := range verdicts {
+		if !strings.Contains(body, `"remembered_fact"`) {
+			t.Fatalf("[decide.fast] was asked something else: %s", body)
+		}
+	}
+
+	out, code = run(t, "", "status")
+	if code != 0 || !strings.Contains(out, "fast model "+srv.URL+"/v1/systemone: verdicts on memories (count from 0.80), shortlist of duplicates") {
+		t.Fatalf("status: exit %d\n%s", code, out)
+	}
+
+	for extra, want := range map[string]string{
+		"\n[decide.fast]\nthreshold = 0.3\n":  "decide.fast.threshold must be above 0.5 and below 1",
+		"\n[decide.fast]\ntimeout = \"1h\"\n": "decide.fast.timeout must be between 10s and 8m",
+		"\n[decide.fast]\nmodle = \"x\"\n":    "unknown setting",
+		"\n[decide.fast]\nsame_floor = 0.8\n": "decide.fast.same_floor must be between 0 and 0.5",
+	} {
+		write(extra)
+		if out, code := run(t, "", "status"); code == 0 || !strings.Contains(out, want) {
+			t.Fatalf("%q: exit %d, want %q\n%s", extra, code, want, out)
+		}
+	}
 }

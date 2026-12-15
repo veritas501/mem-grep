@@ -134,6 +134,16 @@ func shortTime(ts string) string {
 	return ts
 }
 
+// waited says where the time of a pass went: what it spent waiting for each model.
+func waited(rep distill.Report) string {
+	if rep.Distilling+rep.Deciding+rep.Verifying < time.Second {
+		return ""
+	}
+	round := func(d time.Duration) time.Duration { return d.Round(time.Second) }
+	return fmt.Sprintf("; waited %s for the distiller, %s for decisions on new memories, %s for verdicts on known ones",
+		round(rep.Distilling), round(rep.Deciding), round(rep.Verifying))
+}
+
 func plural(n int, word string) string {
 	if n == 1 {
 		return "1 " + word
@@ -685,7 +695,7 @@ takes those marks back, so the history can be distilled after all (--backfill 10
 			if !cmd.Flags().Changed("idle") {
 				sel.idle = time.Duration(set.Distill.Idle)
 			}
-			opt := distill.PassOptions{MaxCalls: maxCalls, Distill: a.distiller(set), Decide: distill.HTTPDecider(set.Decide), Logf: func(format string, args ...any) {
+			opt := distill.PassOptions{MaxCalls: maxCalls, Distill: a.distiller(set), Decide: distill.HTTPDecider(set.Decide), Fast: distill.FastDecider(set.Decide), Logf: func(format string, args ...any) {
 				a.printf(format+"\n", args...)
 			}}
 			if opt.Options, err = sel.options(a); err != nil {
@@ -725,6 +735,7 @@ takes those marks back, so the history can be distilled after all (--backfill 10
 			if rep.Decisions > 0 {
 				a.printf("; %s", plural(rep.Decisions, "decision"))
 			}
+			a.printf("%s", waited(rep))
 			a.printf("\n")
 			if err != nil {
 				return err
